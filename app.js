@@ -408,6 +408,9 @@
     var audio = this.audioEl;
     this._audioPlayRequested = true;
     this.lastError = "";
+    if (typeof this.audioBeforePlay === "function") {
+      try { this.audioBeforePlay(); } catch (e) {}
+    }
     this._applyAudioRate();
     try { audio.currentTime = this._audioStart; } catch (e) {}
     var pr = null;
@@ -442,6 +445,14 @@
         this._applyAudioRate();
         if (Math.abs(audio.currentTime - start) > 0.05) { try { audio.currentTime = start; } catch (e) {} }
         if (audio.paused && !this.lastError) { this._requestAudioPlay(token); }
+      }
+      if (audio.error) {
+        this.lastError = "audio-error";
+        this._pausedFrom = "speaking";
+        this.state = "paused";
+        this._clearTimer();
+        this._emit();
+        return;
       }
       var cur = audio.currentTime;
       if (audio.ended || cur >= end - 0.004) {
@@ -902,9 +913,26 @@
     var audioEl = null;
     if (typeof global.Audio === "function") {
       audioEl = new global.Audio();
-      audioEl.preload = "none"; // load on first play; the service worker caches it on demand
+      audioEl.preload = "none"; // no fetch until first play; the service worker caches it on demand
       audioEl.setAttribute("playsinline", "");
     }
+
+    // Called by the engine right before audio.play(): only then point <audio> at
+    // the MP3, so opening an article (or resetting it) never downloads the audio.
+    function ensureAudioLoadedForCurrent() {
+      if (!audioEl) return;
+      var ai = audioForAccent(currentArticle, settings.accent);
+      if (!ai) return;
+      if (audioEl.error) {
+        audioEl.removeAttribute("src");
+        audioEl.removeAttribute("data-loaded-src");
+      }
+      if (audioEl.getAttribute("data-loaded-src") === ai.src && audioEl.getAttribute("src") === ai.src) return;
+      audioEl.setAttribute("data-loaded-src", ai.src);
+      audioEl.setAttribute("data-src", ai.src);
+      audioEl.src = ai.src;
+    }
+    engine.audioBeforePlay = ensureAudioLoadedForCurrent;
 
     function applyAudioForCurrent() {
       if (!audioEl) { engine.setAudio(null, null); return null; }
@@ -917,7 +945,8 @@
       if (audioEl.getAttribute("data-src") !== ai.src) {
         try { audioEl.pause(); } catch (e) {}
         audioEl.setAttribute("data-src", ai.src);
-        audioEl.src = ai.src;
+        audioEl.removeAttribute("data-loaded-src");
+        audioEl.removeAttribute("src");
         try { audioEl.load(); } catch (e) {}
       }
       engine.setAudio(audioEl, ai.timings);
@@ -929,6 +958,7 @@
       if (!audioEl) return;
       try { audioEl.pause(); } catch (e) {}
       audioEl.removeAttribute("data-src");
+      audioEl.removeAttribute("data-loaded-src");
       audioEl.removeAttribute("src");
       try { audioEl.load(); } catch (e) {}
     }
@@ -1373,11 +1403,11 @@
       progress = {};
       persistProgress();
       clearAudioElement();
-      renderLibrary();
       deleteCacheUrls(urls).then(function (n) {
         var first = builtin[0] || customArticles[0];
         if (first) openArticle(first.id, { fromTop: true });
-        el.sheetHint.textContent = "전체 초기화했어요 · 기사·진행률" + (urls.length ? "· 캐시된 음성 " + n + "개" : "") + " 삭제됨.";
+        renderLibrary();
+        el.sheetHint.textContent = "전체 초기화했어요 · 기사·진행률" + (urls.length ? "·캐시된 음성 " + n + "개" : "") + " 삭제됨.";
       });
     }
 

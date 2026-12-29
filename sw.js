@@ -12,7 +12,7 @@
  * copy with a proper 206 Partial Content response. Deleting an article from
  * the library removes its cached MP3s via caches.delete()/cache.delete() in app.js.
  */
-const CACHE_VERSION = "v1.1.0";
+const CACHE_VERSION = "v1.1.1";
 const CACHE_PREFIX = "someday-shadowing-";
 const CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
 
@@ -107,7 +107,7 @@ self.addEventListener("fetch", event => {
 
   // Neural MP3: on-demand cache (range-aware), never pre-cached.
   if (isAudioRequest(url)) {
-    event.respondWith(handleAudio(req, url));
+    event.respondWith(handleAudio(req, url).catch(() => Response.error()));
     return;
   }
 
