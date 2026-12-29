@@ -247,6 +247,14 @@
     this.repeatDone = 0;
     this.lastError = "";
 
+    // v1.3.0: optional Deepgram Aura-2 streaming TTS backend (AuraSpeaker)
+    this.aura = o.aura || null;
+    this.provider = o.provider === "aura" ? "aura" : "os"; // "os" | "aura"
+    this.auraModel = o.auraModel || "aura-2-thalia-en";
+    this.auraFallback = false;   // true after an Aura failure -> OS TTS takes over
+    this.auraError = null;       // { code, message }
+    this.onAuraError = typeof o.onAuraError === "function" ? o.onAuraError : null;
+
     this._token = 0;
     this._timer = null;
     this._waitDeadline = 0;
@@ -270,6 +278,8 @@
     this._waitTotal = 0;
     this._pausedFrom = null;
     this.lastError = "";
+    this.auraFallback = false;
+    this.auraError = null;
     this._emit();
   };
 
@@ -287,7 +297,11 @@
       mode: this.mode,
       waitSetting: this.waitSetting,
       finished: this.finished,
-      error: this.lastError
+      error: this.lastError,
+      engine: this.provider,
+      auraModel: this.auraModel,
+      auraFallback: !!this.auraFallback,
+      auraError: this.auraError ? this.auraError.code : ""
     };
   };
 
@@ -305,6 +319,7 @@
     this._utterance = null;
     var wasBusy = !!(this.synth && (this.synth.speaking || this.synth.pending));
     if (this.synth) { try { this.synth.cancel(); } catch (e) {} }
+    if (this.aura) { try { this.aura.stop(); } catch (e) {} }
     this._canceledWhileBusy = wasBusy;
     return this._token;
   };
@@ -323,6 +338,60 @@
   };
 
   ShadowingEngine.prototype._speak = function (token) {
+    if (token !== this._token || this.state !== "speaking") return;
+    var item = this.sentences[this.index];
+    if (!item) { this.state = "idle"; this._emit(); return; }
+    if (this.provider === "aura" && this.aura && !this.auraFallback) {
+      this._speakAura(token);
+      return;
+    }
+    this._speakOs(token);
+  };
+
+  // Deepgram Aura-2 path: play the sentence's PCM audio (prefetched when possible) and
+  // prefetch the next sentence while this one plays. A failure falls back to OS TTS.
+  ShadowingEngine.prototype._speakAura = function (token) {
+    var item = this.sentences[this.index];
+    if (!item) { this.state = "idle"; this._emit(); return; }
+    var self = this;
+    try {
+      this.aura.play(item.text, this.auraModel, this.rate, {
+        onEnded: function () {
+          if (token !== self._token || self.state !== "speaking") return;
+          self._afterSpoken(token);
+        },
+        onError: function (err) {
+          if (token !== self._token || self.state !== "speaking") return;
+          var code = (err && err.code) || "tts";
+          self.lastError = "deepgram:" + code;
+          self.auraFallback = true;
+          self.auraError = { code: code, message: (err && err.message) || "Deepgram 연결에 실패했어요." };
+          if (self.onAuraError) { try { self.onAuraError(self.auraError); } catch (e) {} }
+          self._emit();
+          // 키 없음·연결 실패 시에는 같은 문장을 OS TTS로 자동으로 이어 읽는다.
+          self._speakOs(token);
+        }
+      });
+    } catch (e) {
+      this.lastError = "deepgram:playback";
+      this.auraFallback = true;
+      this.auraError = { code: "playback", message: "오디오를 재생하지 못했어요." };
+      if (this.onAuraError) { try { this.onAuraError(this.auraError); } catch (e2) {} }
+      this._emit();
+      this._speakOs(token);
+      return;
+    }
+    this._prefetchAura(this.index + 1);
+  };
+
+  ShadowingEngine.prototype._prefetchAura = function (nextIndex) {
+    if (!this.aura || !this.aura.prefetch) return;
+    var next = this.sentences[nextIndex];
+    if (!next) return;
+    try { this.aura.prefetch(next.text, this.auraModel); } catch (e) {}
+  };
+
+  ShadowingEngine.prototype._speakOs = function (token) {
     if (token !== this._token || this.state !== "speaking") return;
     var item = this.sentences[this.index];
     if (!item) { this.state = "idle"; this._emit(); return; }
@@ -535,6 +604,63 @@
     if (changed) this._emit();
   };
 
+  // Accent + OS voice + Aura model change together: restart a speaking sentence only once.
+  ShadowingEngine.prototype.setVoiceProfile = function (accent, voice, auraModel) {
+    var nextAccent = accent || "en-US";
+    var nextVoice = voice || null;
+    var nextModel = auraModel || this.auraModel;
+    var changed = this.accent !== nextAccent || this.voice !== nextVoice || this.auraModel !== nextModel;
+    if (!changed) return;
+    this.accent = nextAccent;
+    this.voice = nextVoice;
+    this.auraModel = nextModel;
+    this.auraFallback = false;
+    this.auraError = null;
+    if (this.state === "speaking") {
+      var token = this._stopSpeaking();
+      this._emit();
+      this._scheduleSpeak(token);
+      return;
+    }
+    this._emit();
+  };
+
+  ShadowingEngine.prototype.setProvider = function (provider) {
+    var next = provider === "aura" ? "aura" : "os";
+    if (next === this.provider) { this._emit(); return; }
+    this.provider = next;
+    this.auraFallback = false;
+    this.auraError = null;
+    if (this.state === "speaking") {
+      var token = this._stopSpeaking();
+      this._emit();
+      this._scheduleSpeak(token);
+      return;
+    }
+    this._emit();
+  };
+
+  ShadowingEngine.prototype.setAuraModel = function (model) {
+    var next = model || "aura-2-thalia-en";
+    if (this.auraModel === next) return;
+    this.auraModel = next;
+    this.auraFallback = false;
+    this.auraError = null;
+    if (this.state === "speaking" && this.provider === "aura") {
+      var token = this._stopSpeaking();
+      this._emit();
+      this._scheduleSpeak(token);
+      return;
+    }
+    this._emit();
+  };
+
+  // Called when the API key changes or is cleared: let Aura be tried again.
+  ShadowingEngine.prototype.resetAura = function () {
+    this.auraFallback = false;
+    this.auraError = null;
+  };
+
   ShadowingEngine.prototype.setMode = function (mode) {
     var next = mode === "shadow" ? "shadow" : "continuous";
     if (next === this.mode) return;
@@ -572,6 +698,448 @@
   };
 
   /* ============================================================
+   * 3b. Deepgram Aura-2 streaming TTS (wss://api.deepgram.com/v1/speak)
+   *
+   * Official docs checked 2026-12 (developers.deepgram.com):
+   *  - Browser clients authenticate with the Sec-WebSocket-Protocol subprotocols
+   *    `["token", <api key>]` (custom Authorization headers are not allowed in browsers).
+   *  - Streaming output encodings: linear16 / mulaw / alaw only (no mp3); sample_rate 24000.
+   *  - Aura-2 UK (en-GB) voices: aura-2-draco-en (male), aura-2-pandora-en (female).
+   *  - Limits: 2000 chars per Speak, 2400 chars/min per socket, 20 Flush per 60 s,
+   *    60 min per connection. -> one short WebSocket per sentence (Speak -> Flush -> Close)
+   *    keeps every sentence far inside those limits.
+   * ============================================================ */
+
+  var AURA2_ENDPOINT = "wss://api.deepgram.com/v1/speak";
+  var AURA2_SAMPLE_RATE = 24000;
+  var AURA2_MAX_CHARS = 2000;
+
+  // Model ids verified against the official "Voices and languages" table
+  // (developers.deepgram.com/docs/tts-models).
+  var AURA2_VOICES = {
+    "en-US": [
+      { id: "aura-2-thalia-en", name: "Thalia", note: "여성 · 기본" },
+      { id: "aura-2-asteria-en", name: "Asteria", note: "여성" },
+      { id: "aura-2-luna-en", name: "Luna", note: "여성" },
+      { id: "aura-2-orion-en", name: "Orion", note: "남성" },
+      { id: "aura-2-apollo-en", name: "Apollo", note: "남성" }
+    ],
+    "en-GB": [
+      { id: "aura-2-draco-en", name: "Draco", note: "남성 · 기본" },
+      { id: "aura-2-pandora-en", name: "Pandora", note: "여성" }
+    ]
+  };
+
+  function auraVoicesForAccent(accent) {
+    var key = accent === "en-GB" ? "en-GB" : "en-US";
+    return AURA2_VOICES[key].map(function (v) { return { id: v.id, name: v.name, note: v.note }; });
+  }
+
+  function defaultAuraVoiceForAccent(accent) {
+    return auraVoicesForAccent(accent)[0].id;
+  }
+
+  function isAuraVoice(model, accent) {
+    var keys = accent ? [accent === "en-GB" ? "en-GB" : "en-US"] : ["en-US", "en-GB"];
+    for (var k = 0; k < keys.length; k++) {
+      var list = AURA2_VOICES[keys[k]];
+      for (var i = 0; i < list.length; i++) if (list[i].id === model) return true;
+    }
+    return false;
+  }
+
+  function buildDeepgramSpeakUrl(model, opts) {
+    var o = opts || {};
+    var base = o.endpoint || AURA2_ENDPOINT;
+    var m = model || "aura-2-thalia-en";
+    var sr = o.sampleRate || AURA2_SAMPLE_RATE;
+    return base + "?model=" + encodeURIComponent(m) + "&encoding=linear16&sample_rate=" + encodeURIComponent(String(sr));
+  }
+
+  function auraError(code, message) {
+    var e = new Error(message || code);
+    e.code = code;
+    return e;
+  }
+
+  function concatUint8(chunks) {
+    var total = 0;
+    for (var i = 0; i < chunks.length; i++) total += chunks[i].length;
+    var out = new Uint8Array(total);
+    var offset = 0;
+    for (var j = 0; j < chunks.length; j++) {
+      out.set(chunks[j], offset);
+      offset += chunks[j].length;
+    }
+    return out;
+  }
+
+  // Deepgram linear16: 16-bit little-endian signed mono PCM -> Float32 [-1, 1) for Web Audio.
+  function pcm16ToFloat32(bytes) {
+    var len = bytes.length - (bytes.length % 2);
+    var n = len / 2;
+    var out = new Float32Array(n);
+    var view = new DataView(bytes.buffer, bytes.byteOffset, len);
+    for (var i = 0; i < n; i++) out[i] = view.getInt16(i * 2, true) / 32768;
+    return out;
+  }
+
+  function mapDeepgramClose(code, reason) {
+    var r = String(reason || "");
+    if (code === 1008 && r.indexOf("DATA-0001") !== -1) {
+      return auraError("rate-limit", "Deepgram 분당 글자 수 한도를 넘었어요. 잠시 후 다시 시도해 주세요.");
+    }
+    if (code === 1009) {
+      return auraError("too-long", "문장이 Deepgram 입력 한도(2,000자)를 넘었어요.");
+    }
+    if (code === 1011 && r.indexOf("NET-0003") !== -1) {
+      return auraError("timeout", "Deepgram 연결 시간이 길어 끝났어요. 다시 시도해 주세요.");
+    }
+    if (code === 1011) {
+      return auraError("server", "Deepgram 서버 오류예요. 잠시 후 다시 시도해 주세요.");
+    }
+    if (code === 1008 || code === 1003) {
+      return auraError("protocol", "Deepgram 요청 형식이 거부됐어요.");
+    }
+    return auraError("network", "Deepgram 연결에 실패했어요. API 키와 네트워크를 확인해 주세요.");
+  }
+
+  // One WebSocket per sentence: Speak -> Flush -> receive binary PCM -> Flushed -> Close.
+  // Resolves { samples: Float32Array, sampleRate, duration, text, model }.
+  function DeepgramTTS(opts) {
+    var o = opts || {};
+    this.apiKey = String(o.apiKey || "").trim();
+    this.WebSocketImpl = o.WebSocket || (typeof WebSocket !== "undefined" ? WebSocket : null);
+    this.sampleRate = o.sampleRate || AURA2_SAMPLE_RATE;
+    this.endpoint = o.endpoint || AURA2_ENDPOINT;
+    this.timeoutMs = typeof o.timeoutMs === "number" ? o.timeoutMs : 30000;
+    this.schedule = o.schedule || function (fn, ms) { return setTimeout(fn, ms); };
+    this.cancel = o.cancel || function (h) { clearTimeout(h); };
+  }
+
+  DeepgramTTS.prototype.setApiKey = function (key) {
+    this.apiKey = String(key == null ? "" : key).trim();
+  };
+
+  DeepgramTTS.prototype.hasKey = function () {
+    return !!this.apiKey;
+  };
+
+  DeepgramTTS.prototype.synthesize = function (text, model) {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var key = String(self.apiKey || "").trim();
+      if (!key) { reject(auraError("no-key", "Deepgram API 키가 없어요. 발음 패널에서 키를 입력해 주세요.")); return; }
+      if (/\s/.test(key)) { reject(auraError("invalid-key", "Deepgram API 키에 공백이 없어야 해요.")); return; }
+      var WS = self.WebSocketImpl || (typeof WebSocket !== "undefined" ? WebSocket : null);
+      if (!WS) { reject(auraError("no-websocket", "이 브라우저에서는 WebSocket을 쓸 수 없어요.")); return; }
+      var spoken = String(text == null ? "" : text).replace(/\s+/g, " ").trim();
+      if (spoken.length > AURA2_MAX_CHARS) spoken = spoken.slice(0, AURA2_MAX_CHARS);
+      if (!spoken) { reject(auraError("empty-text", "빈 문장은 읽을 수 없어요.")); return; }
+
+      var url = buildDeepgramSpeakUrl(model, { sampleRate: self.sampleRate, endpoint: self.endpoint });
+      var ws;
+      try { ws = new WS(url, ["token", key]); }
+      catch (e) { reject(auraError("connect", "Deepgram 연결을 열지 못했어요.")); return; }
+      try { ws.binaryType = "arraybuffer"; } catch (e2) {}
+
+      var chunks = [];
+      var pendingBlobs = 0;
+      var settled = false;
+      var flushed = false;
+      var timer = null;
+
+      function clearTimer() {
+        if (timer != null) { try { self.cancel(timer); } catch (e) {} timer = null; }
+      }
+      function closeSocket() {
+        try { if (ws.readyState === 0 || ws.readyState === 1) ws.close(); } catch (e) {}
+      }
+      function fail(err) {
+        if (settled) return;
+        settled = true;
+        clearTimer();
+        closeSocket();
+        reject(err);
+      }
+      function finish() {
+        if (settled) return;
+        settled = true;
+        clearTimer();
+        var bytes = concatUint8(chunks);
+        var samples = pcm16ToFloat32(bytes);
+        closeSocket();
+        if (!samples.length) { reject(auraError("empty-audio", "Deepgram이 오디오를 보내지 않았어요.")); return; }
+        resolve({
+          samples: samples,
+          sampleRate: self.sampleRate,
+          duration: samples.length / self.sampleRate,
+          text: spoken,
+          model: model || ""
+        });
+      }
+      function maybeFinish() {
+        if (settled || !flushed || pendingBlobs > 0) return;
+        finish();
+      }
+      function send(obj) {
+        try { ws.send(JSON.stringify(obj)); } catch (e) {}
+      }
+
+      ws.onopen = function () {
+        send({ type: "Speak", text: spoken });
+        send({ type: "Flush" });
+      };
+      ws.onmessage = function (ev) {
+        if (settled) return;
+        var data = (ev && Object.prototype.hasOwnProperty.call(ev, "data")) ? ev.data : ev;
+        if (typeof data === "string") {
+          var msg;
+          try { msg = JSON.parse(data); } catch (e) { return; }
+          var type = msg && msg.type;
+          if (type === "Flushed") {
+            flushed = true;
+            send({ type: "Close" });
+            maybeFinish();
+          } else if (type === "Error" || type === "error") {
+            fail(auraError("server", (msg && (msg.message || msg.description)) || "Deepgram 서버 오류"));
+          }
+          // Metadata / Warning frames need no action.
+          return;
+        }
+        if (data && typeof data === "object" && typeof data.arrayBuffer === "function") {
+          // Blob frame (browsers that ignore binaryType="arraybuffer")
+          pendingBlobs++;
+          data.arrayBuffer().then(function (buf) {
+            pendingBlobs--;
+            if (!settled) { chunks.push(new Uint8Array(buf)); maybeFinish(); }
+          }, function () { pendingBlobs--; maybeFinish(); });
+          return;
+        }
+        if (typeof ArrayBuffer !== "undefined" && data instanceof ArrayBuffer) {
+          chunks.push(new Uint8Array(data));
+          return;
+        }
+        if (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView && ArrayBuffer.isView(data)) {
+          chunks.push(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+          return;
+        }
+      };
+      ws.onerror = function () {
+        fail(auraError("network", "Deepgram 연결에 실패했어요. API 키와 네트워크를 확인해 주세요."));
+      };
+      ws.onclose = function (ev) {
+        if (settled) return;
+        var code = ev && ev.code;
+        var reason = (ev && ev.reason) || "";
+        if (!flushed && (code === 1008 || code === 1009 || code === 1011 || code === 1003)) {
+          fail(mapDeepgramClose(code, reason));
+          return;
+        }
+        if (flushed || chunks.length) { flushed = true; maybeFinish(); return; }
+        fail(mapDeepgramClose(code, reason));
+      };
+
+      timer = self.schedule(function () {
+        timer = null;
+        fail(auraError("timeout", "Deepgram 응답이 늦어요. 잠시 후 다시 시도해 주세요."));
+      }, self.timeoutMs);
+    });
+  };
+
+  /* ---------- audio output (browser Web Audio; injectable for tests) ---------- */
+
+  function WebAudioOutput() {
+    this.ctx = null;
+  }
+
+  WebAudioOutput.prototype.ensureContext = function () {
+    if (this.ctx) {
+      if (this.ctx.state === "suspended" && typeof this.ctx.resume === "function") {
+        try { this.ctx.resume(); } catch (e) {}
+      }
+      return this.ctx;
+    }
+    var AC = global.AudioContext || global.webkitAudioContext;
+    if (!AC) return null;
+    try { this.ctx = new AC(); } catch (e) { this.ctx = null; return null; }
+    if (this.ctx.state === "suspended" && typeof this.ctx.resume === "function") {
+      try { this.ctx.resume(); } catch (e) {}
+    }
+    return this.ctx;
+  };
+
+  // Must be called inside the user's tap/click handler so iOS Safari unlocks audio.
+  WebAudioOutput.prototype.unlock = function () {
+    this.ensureContext();
+  };
+
+  WebAudioOutput.prototype.play = function (audio, rate, onEnded) {
+    var ctx = this.ensureContext();
+    if (!ctx) throw auraError("no-audio-context", "이 브라우저에서는 오디오 재생을 쓸 수 없어요.");
+    var samples = audio.samples;
+    var sr = audio.sampleRate || AURA2_SAMPLE_RATE;
+    var buf = ctx.createBuffer(1, samples.length, sr);
+    if (typeof buf.copyToChannel === "function") {
+      buf.copyToChannel(samples, 0);
+    } else {
+      var ch = buf.getChannelData(0);
+      for (var i = 0; i < samples.length; i++) ch[i] = samples[i];
+    }
+    var src = ctx.createBufferSource();
+    src.buffer = buf;
+    var r = Math.max(0.4, Math.min(2, Number(rate) || 1));
+    if (src.playbackRate) src.playbackRate.value = r;
+    var gain = (typeof ctx.createGain === "function") ? ctx.createGain() : null;
+    if (gain) {
+      if (gain.gain) gain.gain.value = 1;
+      src.connect(gain);
+      gain.connect(ctx.destination);
+    } else {
+      src.connect(ctx.destination);
+    }
+    var handle = {
+      source: src, gain: gain, ended: false,
+      stop: function () {
+        if (handle.ended) return;
+        handle.ended = true;
+        try { src.onended = null; } catch (e) {}
+        try { src.stop(); } catch (e) {}
+        try { src.disconnect(); } catch (e) {}
+        try { if (gain) gain.disconnect(); } catch (e) {}
+      }
+    };
+    src.onended = function () {
+      if (handle.ended) return;
+      handle.ended = true;
+      try { src.disconnect(); } catch (e) {}
+      try { if (gain) gain.disconnect(); } catch (e) {}
+      if (typeof onEnded === "function") onEnded();
+    };
+    try { src.start(0); }
+    catch (e) {
+      handle.ended = true;
+      throw auraError("playback", "오디오를 시작하지 못했어요.");
+    }
+    return handle;
+  };
+
+  WebAudioOutput.prototype.stop = function (handle) {
+    if (handle && typeof handle.stop === "function") handle.stop();
+  };
+
+  /* ---------- AuraSpeaker: per-sentence playback + 1-sentence prefetch cache ---------- */
+
+  function AuraSpeaker(opts) {
+    var o = opts || {};
+    this.tts = o.tts || null;
+    this.output = o.output || null;
+    this.cache = new Map();
+    this.cacheLimit = typeof o.cacheLimit === "number" ? o.cacheLimit : 4;
+    this.current = null;
+    this._token = 0;
+    this.onPlay = typeof o.onPlay === "function" ? o.onPlay : null;
+    this.stats = { requests: 0, cacheHits: 0, prefetches: 0 };
+  }
+
+  AuraSpeaker.prototype._key = function (text, model) {
+    return String(model || "") + "\u0001" + String(text == null ? "" : text);
+  };
+
+  AuraSpeaker.prototype.has = function (text, model) {
+    return this.cache.has(this._key(text, model));
+  };
+
+  AuraSpeaker.prototype.cacheSize = function () { return this.cache.size; };
+
+  AuraSpeaker.prototype._touch = function (key, p) {
+    if (this.cache.get(key) === p) {
+      this.cache.delete(key);
+      this.cache.set(key, p);
+    }
+  };
+
+  AuraSpeaker.prototype._trim = function () {
+    while (this.cache.size > this.cacheLimit) {
+      var oldest = this.cache.keys().next();
+      if (!oldest || oldest.done) break;
+      this.cache.delete(oldest.value);
+    }
+  };
+
+  // Returns a Promise<audio>; in-flight and finished requests are shared via the cache.
+  AuraSpeaker.prototype.fetch = function (text, model) {
+    var key = this._key(text, model);
+    var existing = this.cache.get(key);
+    if (existing) { this.stats.cacheHits++; return existing; }
+    var self = this;
+    if (!this.tts) return Promise.reject(auraError("no-tts", "Deepgram 클라이언트가 없어요."));
+    this.stats.requests++;
+    var p = this.tts.synthesize(text, model);
+    this.cache.set(key, p);
+    p.then(function () {
+      self._touch(key, p);
+    }, function () {
+      // Drop failed requests so the next attempt opens a fresh connection.
+      if (self.cache.get(key) === p) self.cache.delete(key);
+    });
+    this._trim();
+    return p;
+  };
+
+  AuraSpeaker.prototype.prefetch = function (text, model) {
+    if (!this.tts || !text) return null;
+    var key = this._key(text, model);
+    if (this.cache.has(key)) return this.cache.get(key);
+    this.stats.prefetches++;
+    var p = this.fetch(text, model);
+    // Errors are surfaced (and retried) when that sentence is actually played.
+    p.then(function () {}, function () {});
+    return p;
+  };
+
+  AuraSpeaker.prototype.play = function (text, model, rate, handlers) {
+    var self = this;
+    var h = handlers || {};
+    this.stop();
+    var token = ++this._token;
+    var p = this.fetch(text, model);
+    p.then(function (audio) {
+      if (token !== self._token) return;
+      try {
+        var handle = self.output.play(audio, rate, function () {
+          if (token !== self._token) return;
+          self.current = null;
+          if (typeof h.onEnded === "function") h.onEnded();
+        });
+        self.current = handle;
+        if (self.onPlay) { try { self.onPlay({ text: text, model: model, cached: false }); } catch (e) {} }
+      } catch (e) {
+        if (token !== self._token) return;
+        self.current = null;
+        if (typeof h.onError === "function") h.onError(e || auraError("playback", "오디오를 재생하지 못했어요."));
+      }
+    }, function (err) {
+      if (token !== self._token) return;
+      if (typeof h.onError === "function") h.onError(err || auraError("tts", "Deepgram 합성에 실패했어요."));
+    });
+    return token;
+  };
+
+  AuraSpeaker.prototype.stop = function () {
+    this._token++;
+    if (this.current) {
+      var handle = this.current;
+      this.current = null;
+      try { this.output.stop(handle); } catch (e) {}
+    }
+  };
+
+  AuraSpeaker.prototype.clearCache = function () {
+    this.cache.clear();
+  };
+
+  /* ============================================================
    * 4. Core export
    * ============================================================ */
 
@@ -589,7 +1157,22 @@
     exactAccentVoices: exactAccentVoices,
     pickBestVoice: pickBestVoice,
     estimateWaitMs: estimateWaitMs,
-    ShadowingEngine: ShadowingEngine
+    ShadowingEngine: ShadowingEngine,
+    AURA2_ENDPOINT: AURA2_ENDPOINT,
+    AURA2_SAMPLE_RATE: AURA2_SAMPLE_RATE,
+    AURA2_MAX_CHARS: AURA2_MAX_CHARS,
+    AURA2_VOICES: AURA2_VOICES,
+    auraVoicesForAccent: auraVoicesForAccent,
+    defaultAuraVoiceForAccent: defaultAuraVoiceForAccent,
+    isAuraVoice: isAuraVoice,
+    buildDeepgramSpeakUrl: buildDeepgramSpeakUrl,
+    auraError: auraError,
+    concatUint8: concatUint8,
+    pcm16ToFloat32: pcm16ToFloat32,
+    mapDeepgramClose: mapDeepgramClose,
+    DeepgramTTS: DeepgramTTS,
+    WebAudioOutput: WebAudioOutput,
+    AuraSpeaker: AuraSpeaker
   };
 
   global.ShadowingCore = Core;
@@ -607,7 +1190,9 @@
   var KEYS = {
     custom: "somedayShadowing.v1.customArticles",
     settings: "somedayShadowing.v1.settings",
-    progress: "somedayShadowing.v1.progress"
+    progress: "somedayShadowing.v1.progress",
+    // Deepgram API 키는 settings와 분리된 별도 키에만 보관한다 (JSON 백업에 절대 포함하지 않음).
+    deepgramKey: "somedayShadowing.v1.deepgramKey"
   };
 
   function readJSON(key, fallback) {
@@ -650,6 +1235,10 @@
       firstPlayHint: $("firstPlayHint"), hintClose: $("hintClose"), noTts: $("noTts"),
       reader: $("reader"),
       voiceSelect: $("voiceSelect"), voiceNote: $("voiceNote"), voiceBadge: $("voiceBadge"),
+      voiceTip: $("voiceTip"), auraTip: $("auraTip"), voiceSelectRow: $("voiceSelectRow"), auraVoiceRow: $("auraVoiceRow"),
+      auraVoiceSelect: $("auraVoiceSelect"), deepgramBox: $("deepgramBox"),
+      dgKeyInput: $("dgKeyInput"), dgKeyToggle: $("dgKeyToggle"), dgKeySave: $("dgKeySave"), dgKeyClear: $("dgKeyClear"),
+      dgKeyNote: $("dgKeyNote"), dgStatus: $("dgStatus"),
       rateValue: $("rateValue"), rateSlider: $("rateSlider"),
       shadowOptions: $("shadowOptions"), shadowNote: $("shadowNote"),
       phaseLine: $("phaseLine"), waitTrack: $("waitTrack"), waitFill: $("waitFill"),
@@ -667,7 +1256,8 @@
     /* ---------- state ---------- */
     var DEFAULT_SETTINGS = {
       accent: "en-US", voiceByAccent: {}, rate: 1, mode: "continuous",
-      waitSetting: "auto", repeat: 1, currentArticleId: "", hintDismissed: false
+      waitSetting: "auto", repeat: 1, currentArticleId: "", hintDismissed: false,
+      engine: "os", auraVoiceByAccent: {}
     };
 
     var savedSettings = readJSON(KEYS.settings, {});
@@ -675,6 +1265,10 @@
     if (!settings.voiceByAccent || typeof settings.voiceByAccent !== "object") settings.voiceByAccent = {};
     if (settings.accent !== "en-US" && settings.accent !== "en-GB") settings.accent = "en-US";
     if (settings.mode !== "shadow" && settings.mode !== "continuous") settings.mode = "continuous";
+    if (settings.engine !== "os" && settings.engine !== "deepgram") settings.engine = "os";
+    if (!settings.auraVoiceByAccent || typeof settings.auraVoiceByAccent !== "object") settings.auraVoiceByAccent = {};
+    // 어떤 경로로든 settings에 섞여 들어온 비밀값은 즉시 버린다.
+    delete settings.deepgramKey; delete settings.deepgramApiKey; delete settings.apiKey; delete settings.token;
     if (!/^(auto|2|4|6|8)$/.test(String(settings.waitSetting))) settings.waitSetting = "auto";
     settings.waitSetting = String(settings.waitSetting);
     var savedRate = Number(settings.rate);
@@ -725,14 +1319,84 @@
     function persistCustom() { writeJSON(KEYS.custom, customArticles); }
     function persistProgress() { writeJSON(KEYS.progress, progress); }
 
+    /* ---------- deepgram API key & connection status ---------- */
+    var DG_KEY_NOTE_OK = "키는 이 기기 브라우저의 localStorage에만 저장되고 JSON 백업 파일에는 포함되지 않아요. Deepgram WebSocket(wss://api.deepgram.com/v1/speak)으로 문장마다 실시간 합성해 재생하고, 연결에 실패하면 OS TTS로 자동 대체해요.";
+    var DG_KEY_NOTE_EMPTY = "아직 Deepgram API 키가 없어요. Deepgram 콘솔에서 발급받은 키를 붙여 넣고 저장하세요. 키는 이 기기 브라우저의 localStorage에만 저장되고 JSON 백업 파일에는 포함되지 않아요.";
+    var DG_STATUS_TEXT = {
+      none: "Deepgram 키 없음",
+      saved: "Deepgram 키 저장됨",
+      ready: "Aura-2 연결됨",
+      error: "연결 실패 · OS TTS 대체"
+    };
+
+    function readDeepgramKey() {
+      try { return String(global.localStorage.getItem(KEYS.deepgramKey) || "").trim(); } catch (e) { return ""; }
+    }
+    function writeDeepgramKey(key) {
+      try {
+        if (key) global.localStorage.setItem(KEYS.deepgramKey, key);
+        else global.localStorage.removeItem(KEYS.deepgramKey);
+        return true;
+      } catch (e) { return false; }
+    }
+    function maskDeepgramKey(key) {
+      var k = String(key || "");
+      if (!k) return "";
+      return "••••" + k.slice(-4);
+    }
+    function setDgStatus(state, noteText) {
+      if (el.dgStatus) {
+        var text = DG_STATUS_TEXT[state] || DG_STATUS_TEXT.none;
+        if (state === "saved" || state === "ready") {
+          var masked = maskDeepgramKey(readDeepgramKey());
+          if (masked) text += " · " + masked;
+        }
+        el.dgStatus.textContent = text;
+        el.dgStatus.setAttribute("data-state", state);
+      }
+      if (el.dgKeyClear) el.dgKeyClear.disabled = !readDeepgramKey();
+      if (noteText !== undefined && el.dgKeyNote) el.dgKeyNote.textContent = noteText;
+    }
+    function refreshDgStatusFromKey() {
+      if (readDeepgramKey()) setDgStatus("saved", DG_KEY_NOTE_OK);
+      else setDgStatus("none", DG_KEY_NOTE_EMPTY);
+    }
+
+    /* ---------- deepgram aura-2 streaming ---------- */
+    var auraOutput = new WebAudioOutput();
+    var deepgramTTS = new DeepgramTTS({
+      apiKey: readDeepgramKey(),
+      WebSocket: typeof global.WebSocket === "function" ? global.WebSocket : null,
+      schedule: function (fn, ms) { return global.setTimeout(fn, ms); },
+      cancel: function (h) { global.clearTimeout(h); },
+      timeoutMs: 30000
+    });
+    var auraSpeaker = new AuraSpeaker({
+      tts: deepgramTTS,
+      output: auraOutput,
+      onPlay: function () {
+        if (settings.engine === "deepgram" && engine && engine.provider === "aura" && !engine.auraFallback) {
+          setDgStatus("ready", DG_KEY_NOTE_OK);
+        }
+      }
+    });
+
     /* ---------- engine ---------- */
     var engine = new ShadowingEngine({
       synth: synth,
       Utterance: UtteranceCtor,
+      aura: auraSpeaker,
+      provider: settings.engine === "deepgram" ? "aura" : "os",
+      auraModel: resolveAuraModel(),
       schedule: function (fn, ms) { return global.setTimeout(fn, ms); },
       cancelScheduled: function (h) { global.clearTimeout(h); },
       now: function () { return Date.now(); },
-      onChange: handleEngineChange
+      onChange: handleEngineChange,
+      onAuraError: function (err) {
+        var code = err && err.code;
+        if (code === "no-key") setDgStatus("none", (err && err.message) || "Deepgram API 키가 없어요. 발음 패널에서 키를 입력해 주세요.");
+        else setDgStatus("error", (err && err.message) || "Deepgram 연결에 실패했어요. OS TTS로 대체해요.");
+      }
     });
     engine.rate = Math.round(settings.rate * 100) / 100;
     engine.accent = settings.accent;
@@ -755,6 +1419,27 @@
         }
       }
       return pickBestVoice(voiceList, settings.accent);
+    }
+
+    function resolveAuraModel() {
+      var saved = settings.auraVoiceByAccent ? settings.auraVoiceByAccent[settings.accent] : "";
+      var list = auraVoicesForAccent(settings.accent);
+      for (var i = 0; i < list.length; i++) if (list[i].id === saved) return saved;
+      return list[0].id;
+    }
+
+    function populateAuraSelect() {
+      var select = el.auraVoiceSelect;
+      if (!select) return;
+      select.innerHTML = "";
+      var list = auraVoicesForAccent(settings.accent);
+      for (var i = 0; i < list.length; i++) {
+        var opt = doc.createElement("option");
+        opt.value = list[i].id;
+        opt.textContent = "Aura-2 " + list[i].name + " · " + list[i].note + " (" + list[i].id + ")";
+        select.appendChild(opt);
+      }
+      select.value = resolveAuraModel();
     }
 
     function populateVoiceSelect() {
@@ -801,30 +1486,43 @@
         note = "기기 보이스 목록을 불러오는 중이에요… 잠시 후 자동으로 채워져요.";
       } else if (!exact.length) {
         note = accentName + " 보이스가 이 기기에 아직 없어요. 지금은 다른 영어 보이스로 대신 읽어요. " +
-          "(iPhone: 설정 › 접근성 › 콘텐츠 읽기 › 음성 › 음성 › English에서 " +
-          (settings.accent === "en-GB" ? "Serena · Daniel" : "Allison · Samantha") + " 추가)";
+          "iOS Safari는 설정에서 받은 Enhanced/Siri 음성을 웹에 노출하지 않습니다. 자연스러운 AI 음성은 아래 Deepgram Aura-2 키를 입력해 사용하세요.";
       } else if (best && !/enhanced|premium|natural|neural|siri|google/i.test(best.name)) {
-        note = "더 자연스러운 목소리를 쓰려면 iPhone 설정 › 접근성 › 콘텐츠 읽기 › 음성 › English에서 " +
-          (settings.accent === "en-GB" ? "Serena · Daniel" : "Allison · Samantha") +
-          " Enhanced/Premium 보이스를 내려받아 주세요. 지금은 “" + best.name + "”로 읽어요.";
+        note = "지금은 “" + best.name + "” 기본 음성으로 읽어요. " +
+          "iOS Safari는 설정에서 받은 Enhanced/Siri 음성을 웹에 노출하지 않습니다. 자연스러운 AI 음성은 아래 Deepgram Aura-2 키를 입력해 사용하세요.";
       } else if (stillThere) {
         note = "직접 고른 보이스로 읽어요.";
       } else if (best) {
         note = "“" + best.name + "” 보이스로 읽어요. 드롭다운에서 다른 보이스를 고를 수 있어요.";
+      }
+      if (settings.engine === "deepgram") {
+        if (!readDeepgramKey()) {
+          note = "Deepgram API 키를 입력하면 Aura-2 보이스로 읽어요. 키가 없으면 OS TTS로 자동 대체돼요.";
+        } else {
+          var model = resolveAuraModel();
+          var vlist = auraVoicesForAccent(settings.accent);
+          var vname = model;
+          for (var a = 0; a < vlist.length; a++) if (vlist[a].id === model) vname = vlist[a].name + " · " + model;
+          note = "Deepgram Aura-2 보이스 “" + vname + "”(" + accentName + ")로 문장마다 실시간 합성해요.";
+        }
       }
       el.voiceNote.textContent = note;
       syncVoiceSource();
     }
 
     function syncVoiceSource() {
-      // Every article is read by the device's own speech engine (OS TTS) — there are no
-      // pre-rendered audio files, so the badge is always the same.
+      var aura = settings.engine === "deepgram";
       if (el.voiceBadge) {
-        el.voiceBadge.textContent = "OS TTS (기기 음성)";
-        el.voiceBadge.setAttribute("data-source", "tts");
-        el.voiceBadge.classList.remove("is-ai");
+        el.voiceBadge.textContent = aura ? "Deepgram Aura-2 (실시간 AI)" : "OS TTS (기기 음성)";
+        el.voiceBadge.setAttribute("data-source", aura ? "aura" : "tts");
+        el.voiceBadge.classList.toggle("is-ai", aura);
       }
-      if (el.voiceSelect) el.voiceSelect.disabled = !synth || !UtteranceCtor;
+      if (el.voiceSelect) el.voiceSelect.disabled = aura || !synth || !UtteranceCtor;
+      if (el.voiceSelectRow) el.voiceSelectRow.hidden = aura;
+      if (el.auraVoiceRow) el.auraVoiceRow.hidden = !aura;
+      if (el.voiceTip) el.voiceTip.hidden = aura;
+      if (el.auraTip) el.auraTip.hidden = !aura;
+      if (el.deepgramBox) el.deepgramBox.classList.toggle("is-active", aura);
     }
 
     function refreshVoices() {
@@ -915,6 +1613,12 @@
         accentBtns[i].classList.toggle("on", on);
         accentBtns[i].setAttribute("aria-pressed", on ? "true" : "false");
       }
+      var engineBtns = doc.querySelectorAll("[data-engine]");
+      for (var g = 0; g < engineBtns.length; g++) {
+        var gon = (engineBtns[g].getAttribute("data-engine") === "deepgram") === (settings.engine === "deepgram");
+        engineBtns[g].classList.toggle("on", gon);
+        engineBtns[g].setAttribute("aria-pressed", gon ? "true" : "false");
+      }
       var rateBtns = doc.querySelectorAll("[data-rate]");
       for (var r = 0; r < rateBtns.length; r++) {
         var rv = Number(rateBtns[r].getAttribute("data-rate"));
@@ -945,6 +1649,7 @@
         repBtns[p].classList.toggle("on", val === engine.repeat);
       }
       el.firstPlayHint.hidden = !!settings.hintDismissed;
+      populateAuraSelect();
       populateVoiceSelect();
     }
 
@@ -972,7 +1677,7 @@
       var phase;
       if (!total) phase = "문장이 없어요";
       else if (snap.state === "waiting") phase = "따라 말하기 · " + (Math.max(0, snap.remainingMs) / 1000).toFixed(1) + "초 남음";
-      else if (snap.state === "speaking") phase = (idx + 1) + " / " + total + " · 재생 중" + repeatTag(snap);
+      else if (snap.state === "speaking") phase = (idx + 1) + " / " + total + " · " + (snap.engine === "aura" ? (snap.auraFallback ? "재생 중 · OS TTS 대체" : "Aura-2 재생 중") : "재생 중") + repeatTag(snap);
       else if (snap.state === "paused") phase = (idx + 1) + " / " + total + " · 일시정지";
       else phase = snap.finished ? "마지막 문장까지 끝났어요 · 재생을 누르면 처음부터" : (idx + 1) + " / " + total + " · 멈춤";
       el.phaseLine.textContent = phase;
@@ -1012,6 +1717,7 @@
       }
       lastSavedIndex = -1;
       engine.load(sentences, start);
+      if (auraSpeaker) auraSpeaker.clearCache();
       applyPrefsToUI();
     }
 
@@ -1101,6 +1807,7 @@
       for (var i = 0; i < customArticles.length; i++) if (customArticles[i].id === id) target = customArticles[i];
       if (!target) return;
       if (!global.confirm('"' + target.title + '" 기사를 삭제할까요?')) return;
+      if (auraSpeaker) auraSpeaker.clearCache();
       customArticles = customArticles.filter(function (a) { return a.id !== id; });
       persistCustom();
       delete progress[id];
@@ -1115,6 +1822,7 @@
       var article = findArticle(id);
       if (!article) return;
       if (!global.confirm('"' + article.title + '" 기사를 초기화할까요?\n\n· 따라 말하기 위치(진행률) 삭제')) return;
+      if (auraSpeaker) auraSpeaker.clearCache();
       delete progress[id];
       persistProgress();
       if (currentArticle && currentArticle.id === id) {
@@ -1127,6 +1835,7 @@
     // 전체 초기화: 내 기사 전체 비우기 + 모든 진행률 삭제
     function resetAllArticles() {
       if (!global.confirm('전체 초기화할까요?\n\n· 내 기사 모두 삭제\n· 모든 기사의 따라 말하기 위치 삭제')) return;
+      if (auraSpeaker) auraSpeaker.clearCache();
       customArticles = [];
       persistCustom();
       progress = {};
@@ -1189,12 +1898,33 @@
       }).then(function () { el.addFile.value = ""; });
     }
 
+    // 백업에는 비밀값(API 키·토큰 등)을 절대 넣지 않는다.
+    function stripSecretFields(obj) {
+      var out = {};
+      if (!obj || typeof obj !== "object") return out;
+      for (var k in obj) {
+        if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+        if (/key|token|secret|password/i.test(k)) continue;
+        out[k] = obj[k];
+      }
+      return out;
+    }
+
+    function buildBackupSettings() {
+      // Deepgram API 키는 settings가 아니라 별도 localStorage 키에만 있으므로 여기에도 없다.
+      return stripSecretFields(Object.assign({}, settings, {
+        repeat: repeatToSetting(engine.repeat), rate: engine.rate, accent: settings.accent,
+        mode: engine.mode, waitSetting: engine.waitSetting,
+        engine: settings.engine, auraVoiceByAccent: settings.auraVoiceByAccent
+      }));
+    }
+
     function exportBackup() {
       var payload = {
         app: "somedaytalks-shadowing",
         version: 1,
         exportedAt: new Date().toISOString(),
-        settings: Object.assign({}, settings, { repeat: repeatToSetting(engine.repeat), rate: engine.rate, accent: settings.accent, mode: engine.mode, waitSetting: engine.waitSetting }),
+        settings: buildBackupSettings(),
         articles: customArticles
       };
       try {
@@ -1209,7 +1939,7 @@
         a.click();
         a.remove();
         global.setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
-        el.sheetHint.textContent = "내 기사 " + customArticles.length + "개와 설정을 JSON으로 백업했어요.";
+        el.sheetHint.textContent = "내 기사 " + customArticles.length + "개와 설정을 JSON으로 백업했어요. (Deepgram API 키는 포함되지 않아요.)";
       } catch (e) {
         el.sheetHint.textContent = "백업 파일을 만들지 못했어요.";
       }
@@ -1224,12 +1954,23 @@
       if (s.mode === "shadow" || s.mode === "continuous") settings.mode = s.mode;
       if (/^(auto|2|4|6|8)$/.test(String(s.waitSetting))) settings.waitSetting = String(s.waitSetting);
       settings.repeat = s.repeat === "inf" ? "inf" : repeatToSetting(repeatFromSetting(s.repeat));
+      if (s.engine === "os" || s.engine === "deepgram") settings.engine = s.engine;
+      if (s.auraVoiceByAccent && typeof s.auraVoiceByAccent === "object") {
+        var nextAura = {};
+        if (typeof s.auraVoiceByAccent["en-US"] === "string" && isAuraVoice(s.auraVoiceByAccent["en-US"], "en-US")) nextAura["en-US"] = s.auraVoiceByAccent["en-US"];
+        if (typeof s.auraVoiceByAccent["en-GB"] === "string" && isAuraVoice(s.auraVoiceByAccent["en-GB"], "en-GB")) nextAura["en-GB"] = s.auraVoiceByAccent["en-GB"];
+        settings.auraVoiceByAccent = nextAura;
+      }
+      // Deepgram API 키는 백업에서 읽지 않는다 (이 기기의 localStorage에만 보관).
       persistSettings();
       engine.rate = Math.round(settings.rate * 100) / 100;
       engine.mode = settings.mode;
       engine.waitSetting = settings.waitSetting;
       engine.repeat = repeatFromSetting(settings.repeat);
-      engine.setVoice(settings.accent, resolveVoice());
+      engine.setAuraModel(resolveAuraModel());
+      engine.setVoiceProfile(settings.accent, resolveVoice(), resolveAuraModel());
+      engine.setProvider(settings.engine === "deepgram" ? "aura" : "os");
+      refreshDgStatusFromKey();
       applyPrefsToUI();
     }
 
@@ -1287,10 +2028,79 @@
           if (accent !== "en-US" && accent !== "en-GB") return;
           settings.accent = accent;
           persistSettings();
-          engine.setVoice(settings.accent, resolveVoice());
+          engine.setVoiceProfile(settings.accent, resolveVoice(), resolveAuraModel());
           applyPrefsToUI();
         });
       }
+
+      // engine toggle: OS TTS <-> Deepgram Aura-2
+      var engineBtns = doc.querySelectorAll("[data-engine]");
+      for (var g = 0; g < engineBtns.length; g++) {
+        engineBtns[g].addEventListener("click", function () {
+          var next = this.getAttribute("data-engine") === "deepgram" ? "deepgram" : "os";
+          if (settings.engine === next) return;
+          settings.engine = next;
+          persistSettings();
+          engine.setAuraModel(resolveAuraModel());
+          engine.setProvider(next === "deepgram" ? "aura" : "os");
+          refreshDgStatusFromKey();
+          applyPrefsToUI();
+        });
+      }
+
+      // Deepgram API key: saved only to localStorage (somedayShadowing.v1.deepgramKey)
+      function saveDeepgramKey() {
+        var raw = String((el.dgKeyInput && el.dgKeyInput.value) || "").trim();
+        if (!raw) {
+          setDgStatus(readDeepgramKey() ? "saved" : "none", "붙여 넣은 키가 비어 있어요. Deepgram 콘솔에서 발급받은 API 키를 입력해 주세요.");
+          return;
+        }
+        if (/\s/.test(raw)) {
+          setDgStatus(readDeepgramKey() ? "saved" : "none", "키에 공백이 들어 있어요. Deepgram API 키를 다시 확인해 주세요.");
+          return;
+        }
+        if (!writeDeepgramKey(raw)) {
+          setDgStatus(readDeepgramKey() ? "saved" : "none", "키를 저장하지 못했어요. 브라우저 저장 공간을 확인해 주세요.");
+          return;
+        }
+        el.dgKeyInput.value = "";
+        deepgramTTS.setApiKey(raw);
+        engine.resetAura();
+        auraSpeaker.clearCache();
+        setDgStatus("saved", DG_KEY_NOTE_OK);
+        applyPrefsToUI();
+      }
+      if (el.dgKeySave) el.dgKeySave.addEventListener("click", saveDeepgramKey);
+      if (el.dgKeyInput) el.dgKeyInput.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter") { ev.preventDefault(); saveDeepgramKey(); }
+      });
+      if (el.dgKeyClear) el.dgKeyClear.addEventListener("click", function () {
+        writeDeepgramKey("");
+        if (el.dgKeyInput) el.dgKeyInput.value = "";
+        deepgramTTS.setApiKey("");
+        engine.resetAura();
+        auraSpeaker.clearCache();
+        setDgStatus("none", DG_KEY_NOTE_EMPTY);
+        applyPrefsToUI();
+      });
+      if (el.dgKeyToggle) el.dgKeyToggle.addEventListener("click", function () {
+        var inp = el.dgKeyInput;
+        if (!inp) return;
+        var cur = String((inp.getAttribute && inp.getAttribute("type")) || inp.type || "password");
+        var next = cur === "password" ? "text" : "password";
+        inp.type = next;
+        if (inp.setAttribute) inp.setAttribute("type", next);
+        el.dgKeyToggle.setAttribute("aria-pressed", next === "text" ? "true" : "false");
+        el.dgKeyToggle.textContent = next === "text" ? "숨기기" : "보기";
+      });
+      if (el.auraVoiceSelect) el.auraVoiceSelect.addEventListener("change", function () {
+        var model = el.auraVoiceSelect.value;
+        if (!isAuraVoice(model, settings.accent)) model = defaultAuraVoiceForAccent(settings.accent);
+        settings.auraVoiceByAccent[settings.accent] = model;
+        persistSettings();
+        engine.setAuraModel(model);
+        applyPrefsToUI();
+      });
 
       el.voiceSelect.addEventListener("change", function () {
         var uri = el.voiceSelect.value;
@@ -1347,16 +2157,17 @@
         });
       }
 
-      // transport
-      el.btnPlay.addEventListener("click", function () { engine.toggle(); });
-      el.btnReplay.addEventListener("click", function () { engine.replay(); });
-      el.btnPrev.addEventListener("click", function () { engine.step(-1); });
-      el.btnNext.addEventListener("click", function () { engine.step(1); });
+      // transport (unlock Web Audio inside the tap gesture for iOS Safari)
+      el.btnPlay.addEventListener("click", function () { auraOutput.unlock(); engine.toggle(); });
+      el.btnReplay.addEventListener("click", function () { auraOutput.unlock(); engine.replay(); });
+      el.btnPrev.addEventListener("click", function () { auraOutput.unlock(); engine.step(-1); });
+      el.btnNext.addEventListener("click", function () { auraOutput.unlock(); engine.step(1); });
 
       // tap a sentence to jump & play
       el.reader.addEventListener("click", function (ev) {
         var node = ev.target && ev.target.closest ? ev.target.closest(".sent") : null;
         if (!node) return;
+        auraOutput.unlock();
         engine.jump(Number(node.getAttribute("data-idx")));
       });
       el.reader.addEventListener("keydown", function (ev) {
@@ -1364,6 +2175,7 @@
         var node = ev.target && ev.target.closest ? ev.target.closest(".sent") : null;
         if (!node) return;
         ev.preventDefault();
+        auraOutput.unlock();
         engine.jump(Number(node.getAttribute("data-idx")));
       });
 
@@ -1391,10 +2203,10 @@
         var tag = (ev.target && ev.target.tagName || "").toLowerCase();
         if (tag === "input" || tag === "textarea" || tag === "select" || ev.metaKey || ev.ctrlKey || ev.altKey) return;
         if (!el.librarySheet.hidden) return;
-        if (ev.key === " ") { ev.preventDefault(); engine.toggle(); }
-        else if (ev.key === "ArrowRight") { ev.preventDefault(); engine.step(1); }
-        else if (ev.key === "ArrowLeft") { ev.preventDefault(); engine.step(-1); }
-        else if (ev.key === "r" || ev.key === "R") { engine.replay(); }
+        if (ev.key === " ") { ev.preventDefault(); auraOutput.unlock(); engine.toggle(); }
+        else if (ev.key === "ArrowRight") { ev.preventDefault(); auraOutput.unlock(); engine.step(1); }
+        else if (ev.key === "ArrowLeft") { ev.preventDefault(); auraOutput.unlock(); engine.step(-1); }
+        else if (ev.key === "r" || ev.key === "R") { auraOutput.unlock(); engine.replay(); }
       });
 
       global.addEventListener("pagehide", function () {
@@ -1424,6 +2236,7 @@
       // open article
       var wanted = settings.currentArticleId || (builtin[0] && builtin[0].id) || (customArticles[0] && customArticles[0].id);
       openArticle(wanted);
+      refreshDgStatusFromKey();
       applyPrefsToUI();
 
       // service worker (scope ./ within /shadowing/)

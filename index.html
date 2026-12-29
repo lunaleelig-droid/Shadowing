@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>somedaytalks 쉐도잉</title>
-<meta name="description" content="somedaytalks 기사 US/UK 기기 음성(OS TTS) · 속도 조절 · 문장별 쉐도잉 · 기사 업로드">
+<meta name="description" content="somedaytalks 기사 US/UK 낭독 (OS TTS · Deepgram Aura-2) · 속도 조절 · 문장별 쉐도잉 · 기사 업로드">
 <meta name="theme-color" content="#0E7C6B" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#121513" media="(prefers-color-scheme: dark)">
 <meta name="color-scheme" content="light dark">
@@ -46,7 +46,7 @@
 
     <div id="firstPlayHint" class="notice" role="note" hidden>
       <span class="notice-icon" aria-hidden="true">🎧</span>
-      <p>처음 한 번은 아래 <b>재생</b> 버튼을 눌러 주세요. 아이폰은 <b>무음 모드</b>에서 소리가 나지 않을 수 있어요. 자연스러운 미국/영국 음성은 <b>설정 › 접근성 › 콘텐츠 읽기 › 음성</b>에서 <b>Allison·Samantha</b>(US) / <b>Serena·Daniel</b>(UK)의 <b>Enhanced · Premium</b> 보이스를 내려받으면 자동으로 선택돼요.</p>
+      <p>처음 한 번은 아래 <b>재생</b> 버튼을 눌러 주세요. 아이폰은 <b>무음 모드</b>에서 소리가 나지 않을 수 있어요. iOS Safari는 설정에서 받은 Enhanced/Siri 음성을 웹에 노출하지 않습니다. 자연스러운 AI 음성은 아래 Deepgram Aura-2 키를 입력해 사용하세요.</p>
       <button id="hintClose" type="button" class="notice-close" aria-label="안내 닫기">✕</button>
     </div>
 
@@ -66,10 +66,43 @@
             <button type="button" data-accent="en-GB" aria-pressed="false">영국 · UK</button>
           </div>
         </div>
-        <div class="voice-source"><span id="voiceBadge" class="voice-badge" data-source="tts">OS TTS (기기 음성)</span></div>
-        <p class="hint voice-tip">실시간 기기 음성으로 읽어요 — 음원 파일 0KB. 아이폰은 <b>설정 › 접근성 › 콘텐츠 읽기 › 음성 › English</b>에서 <b>Allison · Samantha</b>(US) / <b>Serena · Daniel</b>(UK)의 <b>Enhanced/Premium</b> 보이스를 내려받으면 가장 자연스러운 보이스가 자동으로 선택돼요.</p>
-        <label class="field-label" for="voiceSelect">보이스</label>
-        <select id="voiceSelect" class="select"></select>
+
+        <div class="panel-head engine-head">
+          <h2>발음 엔진</h2>
+          <div class="seg seg-engine" role="group" aria-label="발음 엔진 선택">
+            <button type="button" data-engine="os" aria-pressed="true">OS TTS (기본)</button>
+            <button type="button" data-engine="deepgram" aria-pressed="false">Deepgram Aura-2</button>
+          </div>
+        </div>
+
+        <div class="voice-source">
+          <span id="voiceBadge" class="voice-badge" data-source="tts">OS TTS (기기 음성)</span>
+          <span id="dgStatus" class="dg-status" data-state="none" role="status">Deepgram 키 없음</span>
+        </div>
+        <p id="voiceTip" class="hint voice-tip">실시간 기기 음성으로 읽어요 — 음원 파일 0KB. iOS Safari는 설정에서 받은 Enhanced/Siri 음성을 웹에 노출하지 않습니다. 자연스러운 AI 음성은 아래 Deepgram Aura-2 키를 입력해 사용하세요.</p>
+        <p id="auraTip" class="hint voice-tip" hidden>Deepgram Aura-2가 문장마다 실시간 WebSocket 스트리밍(wss://api.deepgram.com/v1/speak)으로 합성해요. 다음 문장을 미리 받아 끊김 없이 재생하고, 연결에 실패하면 OS TTS로 자동 대체해요.</p>
+
+        <div id="deepgramBox" class="deepgram-box">
+          <label class="field-label" for="dgKeyInput">Deepgram API 키</label>
+          <div class="key-row">
+            <input id="dgKeyInput" class="input key-input" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Deepgram API 키를 붙여 넣으세요">
+            <button id="dgKeyToggle" type="button" class="ghost-btn key-toggle" aria-label="키 표시 전환" aria-pressed="false">보기</button>
+          </div>
+          <div class="form-row key-actions">
+            <button id="dgKeySave" type="button" class="primary-btn">키 저장</button>
+            <button id="dgKeyClear" type="button" class="ghost-btn">키 지우기</button>
+          </div>
+          <p id="dgKeyNote" class="hint" role="status">아직 Deepgram API 키가 없어요. Deepgram 콘솔에서 발급받은 키를 붙여 넣고 저장하세요. 키는 이 기기 브라우저의 localStorage에만 저장되고 JSON 백업 파일에는 포함되지 않아요.</p>
+        </div>
+
+        <div id="voiceSelectRow">
+          <label class="field-label" for="voiceSelect">보이스 (OS TTS)</label>
+          <select id="voiceSelect" class="select"></select>
+        </div>
+        <div id="auraVoiceRow" hidden>
+          <label class="field-label" for="auraVoiceSelect">보이스 (Deepgram Aura-2)</label>
+          <select id="auraVoiceSelect" class="select"></select>
+        </div>
         <p id="voiceNote" class="hint"></p>
       </div>
 

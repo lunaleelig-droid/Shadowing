@@ -4,15 +4,17 @@
  * scope is the site root (https://lunaleelig-droid.github.io/Shadowing/).
  * Every path is relative to this file (`./`), so the app works at any subpath.
  *
- * Playback is real-time OS TTS (speechSynthesis) only — the app ships no audio
- * files (0KB), so the cache holds just the app shell below.
+ * Playback: OS TTS (speechSynthesis) by default, or Deepgram Aura-2 streaming TTS over
+ * WebSocket when the user enters their own API key. The app ships no audio files (0KB),
+ * and the service worker never caches audio or Deepgram requests (they are cross-origin,
+ * so the fetch handler below ignores them).
  *
  * Bump CACHE_VERSION after deploying new files so phones pick up the update.
  * On activate every other `someday-shadowing-*` cache is deleted, which also
  * wipes the retired v1.1.x neural-MP3 caches (audio/*.mp3) still sitting on
  * phones from earlier versions.
  */
-const CACHE_VERSION = "v1.2.0";
+const CACHE_VERSION = "v1.3.0";
 const CACHE_PREFIX = "someday-shadowing-";
 const CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
 
