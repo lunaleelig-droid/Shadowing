@@ -2,7 +2,7 @@
   "id": "./",
   "name": "somedaytalks 쉐도잉",
   "short_name": "쉐도잉",
-  "description": "somedaytalks 기사 US/UK AI 신경망 음성 MP3 · 속도 조절 · 문장별 쉐도잉 · 기사 업로드",
+  "description": "somedaytalks 기사 US/UK 기기 음성(OS TTS) · 속도 조절 · 문장별 쉐도잉 · 기사 업로드",
   "lang": "ko",
   "dir": "ltr",
   "start_url": "./",
