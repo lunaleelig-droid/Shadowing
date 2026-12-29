@@ -4,6 +4,9 @@
  * scope is the site root (https://lunaleelig-droid.github.io/Shadowing/).
  * Every path is relative to this file (`./`), so the app works at any subpath.
  *
+ * v1.3.3: CACHE_VERSION bump for the sentence-boundary fix (the next sentence no longer starts
+ *   from the previous sentence's media buffer - see MediaAudioOutput in app.js).
+ *
  * v1.3.2: CACHE_VERSION bump for the ↻ refresh button, and a message listener so a
  * waiting worker can be told to take over right away (SKIP_WAITING).
  *
@@ -24,7 +27,7 @@
  * wipes the retired v1.1.x neural-MP3 caches (audio/*.mp3) still sitting on
  * phones from earlier versions.
  */
-const CACHE_VERSION = "v1.3.2";
+const CACHE_VERSION = "v1.3.3";
 const CACHE_PREFIX = "someday-shadowing-";
 const CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
 const NETWORK_TIMEOUT_MS = 4000;
@@ -32,9 +35,9 @@ const NETWORK_TIMEOUT_MS = 4000;
 const APP_SHELL = [
   "./",
   "./index.html",
-  "./styles.css?v=132",
-  "./app.js?v=132",
-  "./articles.js?v=132",
+  "./styles.css?v=133",
+  "./app.js?v=133",
+  "./articles.js?v=133",
   "./manifest.webmanifest",
   "./icon-192.png",
   "./icon-512.png",

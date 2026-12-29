@@ -233,6 +233,8 @@
     this.now = o.now || function () { return Date.now(); };
     this.onChange = o.onChange || function () {};
     this.cancelDelayMs = typeof o.cancelDelayMs === "number" ? o.cancelDelayMs : 30;
+    // v1.3.3: pause between one sentence ending and the next starting (0 = immediate).
+    this.sentenceGapMs = typeof o.sentenceGapMs === "number" ? Math.max(0, o.sentenceGapMs) : 0;
 
     this.sentences = [];
     this.index = 0;
@@ -530,7 +532,7 @@
     var moreRepeats = this.repeat === Infinity || this.repeatDone < this.repeat;
     if (moreRepeats) {
       this._emit();
-      this._speak(token);
+      this._speakLater(token);
       return;
     }
     if (this.index >= this.sentences.length - 1) {
@@ -540,7 +542,36 @@
       return;
     }
     if (this.mode === "shadow") { this._startWaiting(); return; }
-    this._playIndex(this.index + 1);
+    this._playIndexLater(this.index + 1);
+  };
+
+  // v1.3.3: never start the next sentence inside the media element's own `ended` handler.
+  // WebKit can replay the resource that just finished when a new src/play lands in that same
+  // task, and iOS speechSynthesis has the same habit right after an utterance ends. A short
+  // gap (default 0 for the engine, 45 ms in the app) lets the audio stack settle and gives a
+  // natural seam between sentences.
+  ShadowingEngine.prototype._speakLater = function (token) {
+    var ms = this.sentenceGapMs;
+    if (!(ms > 0)) { this._speak(token); return; }
+    var self = this;
+    this._clearTimer();
+    this._timer = this.schedule(function () {
+      self._timer = null;
+      if (token !== self._token || self.state !== "speaking") return;
+      self._speak(token);
+    }, ms);
+  };
+
+  ShadowingEngine.prototype._playIndexLater = function (index) {
+    var ms = this.sentenceGapMs;
+    if (!(ms > 0)) { this._playIndex(index); return; }
+    var self = this;
+    this._clearTimer();
+    this._timer = this.schedule(function () {
+      self._timer = null;
+      if (self.state !== "speaking") return;
+      self._playIndex(index);
+    }, ms);
   };
 
   ShadowingEngine.prototype._playIndex = function (index) {
@@ -987,6 +1018,8 @@
       try { ws.binaryType = "arraybuffer"; } catch (e2) {}
 
       var chunks = [];
+      var carry = null;   // v1.3.3: trailing odd byte of a frame, joined to the next frame so
+                          // every chunk is a whole number of 16-bit samples (no byte shift).
       var pendingBlobs = 0;
       var settled = false;
       var flushed = false;
@@ -1038,7 +1071,20 @@
         try { ws.send(JSON.stringify(obj)); } catch (e) {}
       }
       function pushBytes(u8) {
-        chunks.push(u8);
+        if (!u8 || !u8.length) return;
+        var data = u8;
+        if (carry !== null) {
+          var merged = new Uint8Array(carry.length + data.length);
+          merged.set(carry, 0);
+          merged.set(data, carry.length);
+          carry = null;
+          data = merged;
+        }
+        if (data.length % 2 === 1) {
+          carry = data.slice(data.length - 1);
+          data = data.subarray(0, data.length - 1);
+        }
+        if (data.length) chunks.push(data);
         armTimer();
       }
 
@@ -1066,6 +1112,10 @@
           // Metadata / Warning frames need no action.
           return;
         }
+        // v1.3.3: Deepgram sends every audio frame of the sentence before `Flushed`. A binary
+        // frame that arrives after `Flushed` (already sent Close) belongs to nothing we asked
+        // for; appending it would repeat audio at the end, so it is dropped.
+        if (flushed) return;
         if (data && typeof data === "object" && typeof data.arrayBuffer === "function") {
           // Blob frame (browsers that ignore binaryType="arraybuffer")
           pendingBlobs++;
@@ -1251,7 +1301,64 @@
     return buf;
   }
 
-  var SILENT_WAV_URI = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=";
+  // v1.3.3: 3 ms fade-in / 5 ms fade-out at the sentence edges so the seam is clean. A hard
+  // start (and a hard cut at the end) makes a click that on a phone speaker sounds like a
+  // stuttered first syllable. Very short clips are left untouched.
+  function applyEdgeFade(pcm16, sampleRate) {
+    var bytes = (pcm16 && typeof pcm16.length === "number") ? pcm16 : null;
+    if (!bytes) return bytes;
+    var n = (bytes.length - (bytes.length % 2)) / 2;
+    if (n < 8) return bytes;
+    var sr = Number(sampleRate) || AURA2_SAMPLE_RATE;
+    var inN = Math.min(Math.round(sr * 0.003), Math.floor(n / 2));
+    var outN = Math.min(Math.round(sr * 0.005), Math.floor(n / 2));
+    if (inN < 1 && outN < 1) return bytes;
+    var out = new Uint8Array(bytes.length);
+    out.set(bytes);
+    var view = new DataView(out.buffer);
+    var i, g, idx;
+    for (i = 0; i < inN; i++) {
+      g = i / inN;
+      view.setInt16(i * 2, Math.round(view.getInt16(i * 2, true) * g), true);
+    }
+    for (i = 0; i < outN; i++) {
+      g = i / outN;
+      idx = n - 1 - i;
+      view.setInt16(idx * 2, Math.round(view.getInt16(idx * 2, true) * g), true);
+    }
+    return out;
+  }
+
+  // v1.3.3: the old unlock WAV carried a zero-length data chunk. WebKit reports that empty
+  // buffer as an error / an instantly ended resource, and an element left in that state is the
+  // one that later replayed the previous blob from its start. This one holds 40 ms of real
+  // silence (8 kHz, 320 frames) so the element ends its unlock cleanly.
+  var SILENT_WAV_URI =
+    "data:audio/wav;base64,UklGRqQCAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YYACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+  var MEDIA_READY_TIMEOUT_MS = 600;
+  var MEDIA_READY_FALLBACK_MS = 60;
+
+  // Hosts without timers (unit-test sandboxes) still get an immediate start.
+  function mediaDelay(fn, ms) {
+    if (typeof global.setTimeout === "function") return global.setTimeout(fn, ms);
+    fn();
+    return 0;
+  }
+  function mediaCancelDelay(h) {
+    if (typeof global.clearTimeout !== "function") return;
+    try { global.clearTimeout(h); } catch (e) {}
+  }
 
   function MediaAudioOutput() {
     this.audio = null;
@@ -1280,14 +1387,43 @@
     return a;
   };
 
+  // v1.3.3: detach every handler and put the element back to "no media" (pause -> drop src ->
+  // load()). Without load() WebKit keeps the old media resource in the element's pipeline and
+  // merely queues the new blob behind it, so the next play() starts from the *previous*
+  // sentence's buffer - heard as the old opening repeated, then a stutter into the new one.
+  MediaAudioOutput.prototype._detach = function (a) {
+    if (!a) return;
+    try {
+      a.onended = null; a.onerror = null;
+      a.onloadedmetadata = null; a.oncanplay = null; a.oncanplaythrough = null;
+    } catch (e) {}
+    if (typeof a.removeEventListener === "function") {
+      var names = ["loadedmetadata", "canplay", "canplaythrough", "playing", "ended"];
+      for (var i = 0; i < names.length; i++) {
+        try { a.removeEventListener(names[i], this._onReady); } catch (e) {}
+      }
+    }
+  };
+
+  MediaAudioOutput.prototype._reset = function (a) {
+    if (!a) return;
+    this._detach(a);
+    try { a.pause(); } catch (e) {}
+    try { a.removeAttribute("src"); } catch (e) {}
+    try { a.load(); } catch (e2) {}   // aborts a pending play() and empties the decoded buffer
+  };
+
   // Call inside the tap/click handler: iOS Safari only lets a media element start later when it
   // has been played once from a user gesture.
   MediaAudioOutput.prototype.unlock = function () {
     var a = this._ensure();
     if (!a) return false;
     if (this.unlocked) return true;
+    if (this.current) return true;   // a sentence already started inside this tap
     var self = this;
+    this._reset(a);
     try {
+      a.onerror = function () { self._reset(a); };   // a rejected unlock source must not stick
       a.src = SILENT_WAV_URI;
       var p = a.play();
       if (p && typeof p.then === "function") {
@@ -1310,57 +1446,128 @@
     var self = this;
     var pcm = (audio && audio.pcm16 && audio.pcm16.length) ? audio.pcm16 : float32ToPcm16((audio && audio.samples) || null);
     if (!pcm || !pcm.length) throw auraError("empty-audio", "재생할 오디오가 비어 있어요.");
-    var wav = pcm16ToWav(pcm, (audio && audio.sampleRate) || AURA2_SAMPLE_RATE);
+    var sr = (audio && audio.sampleRate) || AURA2_SAMPLE_RATE;
     var url;
-    try { url = global.URL.createObjectURL(new global.Blob([wav], { type: "audio/wav" })); }
-    catch (e) { throw auraError("no-blob", "오디오 파일을 만들지 못했어요."); }
+    try {
+      var wav = pcm16ToWav(applyEdgeFade(pcm, sr), sr);
+      url = global.URL.createObjectURL(new global.Blob([wav], { type: "audio/wav" }));
+    } catch (e) { throw auraError("no-blob", "오디오 파일을 만들지 못했어요."); }
 
-    var handle = {
-      ended: false, source: "media",
-      stop: function () {
-        if (handle.ended) return;
-        handle.ended = true;
-        try { a.onended = null; a.onerror = null; } catch (e) {}
-        try { a.pause(); } catch (e) {}
-        try { global.URL.revokeObjectURL(url); } catch (e) {}
-        if (self.current === handle) self.current = null;
+    var handle = { ended: false, started: false, audible: false, source: "media", url: url, timers: [] };
+    handle.clearTimers = function () {
+      for (var i = 0; i < handle.timers.length; i++) {
+        mediaCancelDelay(handle.timers[i])
       }
+      handle.timers = [];
     };
+    handle.stop = function () { self._abort(handle); };
     this.current = handle;
+
     var finish = function (err) {
       if (handle.ended) return;
       handle.ended = true;
+      handle.clearTimers();
+      self._detach(a);
+      if (err) {
+        // v1.3.3: says whether this sentence had already been heard. A sentence that really
+        // played must never be restarted from the beginning by the Web Audio fallback (that is
+        // the "same words twice" the user heard).
+        try { err.mediaStarted = !!handle.audible; } catch (e) {}
+        try { a.pause(); } catch (e) {}
+      }
       try { global.URL.revokeObjectURL(url); } catch (e) {}
       if (self.current === handle) self.current = null;
       if (err) { if (typeof onError === "function") onError(err); }
       else if (typeof onEnded === "function") onEnded();
     };
-    a.onended = function () { finish(null); };
+
+    var applyRate = function () {
+      var r = Math.max(0.4, Math.min(2, Number(rate) || 1));
+      // iOS resets playbackRate when a new resource loads, so set both and re-apply after load.
+      try { a.defaultPlaybackRate = r; } catch (e) {}
+      try { a.playbackRate = r; } catch (e) {}
+      try { if ("preservesPitch" in a) a.preservesPitch = true; } catch (e) {}
+    };
+
+    var start = function () {
+      if (handle.ended || handle.started) return;
+      handle.started = true;
+      handle.clearTimers();
+      applyRate();
+      try { a.currentTime = 0; } catch (e) {}
+      var played;
+      try { played = a.play(); }
+      catch (e) {
+        finish(auraError("playback", "오디오를 시작하지 못했어요."));
+        return;
+      }
+      if (played && typeof played.then === "function") {
+        played.then(function () {}, function () {
+          finish(auraError("playback", "오디오를 시작하지 못했어요. 재생을 한 번 더 눌러 주세요.", "오디오 시작 차단"));
+        });
+      }
+    };
+
+    var onReady = function () {
+      if (handle.ended || handle.started) return;
+      handle.clearTimers();
+      start();
+    };
+
+    // Start only once the new blob is really loaded (canplay / loadedmetadata). Playing into a
+    // still-loading element makes WebKit stall on the first frames and resume - the "stutter".
+    var readyCheck = function () {
+      if (handle.ended || handle.started) return;
+      if (a.readyState >= 1) { onReady(); return; }
+      handle.timers.push(mediaDelay(function () {
+        if (handle.ended || handle.started) return;
+        if (a.readyState >= 1) { onReady(); return; }
+        // A source that never reports ready still gets one attempt (never a silent tap).
+        handle.timers.push(mediaDelay(onReady, MEDIA_READY_TIMEOUT_MS));
+      }, MEDIA_READY_FALLBACK_MS));
+    };
+
+    this._reset(a);
     a.onerror = function () { finish(auraError("playback", "오디오를 재생하지 못했어요.")); };
-    try { a.pause(); } catch (e) {}
-    a.src = url;
-    var r = Math.max(0.4, Math.min(2, Number(rate) || 1));
-    try { a.playbackRate = r; } catch (e) {}
-    try { if ("preservesPitch" in a) a.preservesPitch = true; } catch (e) {}
-    try { a.currentTime = 0; } catch (e) {}
-    var played;
-    try { played = a.play(); }
-    catch (e) {
-      handle.ended = true;
-      try { global.URL.revokeObjectURL(url); } catch (e2) {}
-      throw auraError("playback", "오디오를 시작하지 못했어요.");
+    a.onended = function () { if (handle.started) finish(null); };
+    if (typeof a.addEventListener === "function") {
+      try {
+        a.addEventListener("playing", function () { handle.audible = true; });
+      } catch (e) {}
     }
-    if (played && typeof played.then === "function") {
-      played.then(function () {}, function () {
-        finish(auraError("playback", "오디오를 시작하지 못했어요. 재생을 한 번 더 눌러 주세요.", "오디오 시작 차단"));
-      });
+    if (typeof a.addEventListener === "function") {
+      handle.onReady = onReady;
+      this._onReady = onReady;
+      try {
+        a.addEventListener("loadedmetadata", onReady);
+        a.addEventListener("canplay", onReady);
+      } catch (e) {}
     }
+    try { a.src = url; } catch (e) {
+      finish(auraError("playback", "오디오를 불러오지 못했어요."));
+      return handle;
+    }
+    try { a.load(); } catch (e2) {}
+    readyCheck();
     return handle;
+  };
+
+  // Tear a handle down (pause + drop the source + revoke the blob). Used by stop() and by a
+  // playback error, so a failed sentence can never keep playing under the Web Audio fallback.
+  MediaAudioOutput.prototype._abort = function (handle) {
+    if (!handle || handle.ended) return;
+    handle.ended = true;
+    if (typeof handle.clearTimers === "function") handle.clearTimers();
+    var a = this.audio;
+    if (a && handle.source === "media") this._reset(a);
+    if (handle.url) { try { global.URL.revokeObjectURL(handle.url); } catch (e) {} }
+    if (this.current === handle) this.current = null;
   };
 
   MediaAudioOutput.prototype.stop = function (handle) {
     var h = handle || this.current;
-    if (h && typeof h.stop === "function") h.stop();
+    if (h && typeof h.stop === "function") { try { h.stop(); } catch (e) {} }
+    else if (h) this._abort(h);
     if (this.current === h) this.current = null;
   };
 
@@ -1392,6 +1599,7 @@
     };
 
     function run(output, isFallback) {
+      var local = null;
       var handle = output.play(audio, rate, function () {
         if (facade.ended) return;
         facade.ended = true;
@@ -1400,7 +1608,12 @@
         if (typeof onEnded === "function") onEnded();
       }, function (err) {
         if (facade.ended) return;
-        if (!isFallback && self.secondary) {
+        var heard = !!(err && err.mediaStarted) || !!(local && local.audible);
+        if (!isFallback && self.secondary && !heard) {
+          // v1.3.3: silence the media element before the Web Audio fallback starts, so one
+          // sentence can never come out of two outputs at once - and never restart a sentence
+          // that was already being heard.
+          try { output.stop(local || handle); } catch (e3) {}
           facade.inner = null;
           try { run(self.secondary, true); return; } catch (e2) {}
         }
@@ -1409,6 +1622,7 @@
         if (self.current === facade) self.current = null;
         if (typeof onError === "function") onError(err);
       });
+      local = handle;
       facade.inner = handle;
     }
 
@@ -1621,6 +1835,8 @@
     pcm16ToFloat32: pcm16ToFloat32,
     float32ToPcm16: float32ToPcm16,
     pcm16ToWav: pcm16ToWav,
+    applyEdgeFade: applyEdgeFade,
+    SILENT_WAV_URI: SILENT_WAV_URI,
     mapDeepgramClose: mapDeepgramClose,
     DeepgramTTS: DeepgramTTS,
     WebAudioOutput: WebAudioOutput,
@@ -1988,6 +2204,8 @@
       synth: synth,
       Utterance: UtteranceCtor,
       aura: auraSpeaker,
+      // v1.3.3: 45 ms seam between sentences (see _playIndexLater).
+      sentenceGapMs: 45,
       provider: settings.engine === "deepgram" ? "aura" : "os",
       auraModel: resolveAuraModel(),
       schedule: function (fn, ms) { return global.setTimeout(fn, ms); },
