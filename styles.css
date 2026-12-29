@@ -142,6 +142,17 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .refresh-btn:disabled { opacity: 0.65; cursor: default; }
 .refresh-btn.is-busy { animation: refresh-spin 0.9s linear infinite; }
 @keyframes refresh-spin { to { transform: rotate(360deg); } }
+.brand-name { overflow: hidden; text-overflow: ellipsis; }
+/* v1.3.2: keep the brand + ＋ 추가 / ☰ 기사 / ↻ on one line on iPhone widths */
+@media (max-width: 430px) {
+  .topbar { gap: 6px; }
+  .brand { gap: 6px; }
+  .brand-mark { width: 34px; height: 34px; border-radius: 10px; }
+  .brand-name { font-size: 14px; }
+  .topbar-actions { gap: 4px; }
+  .pill-btn { padding: 0 8px; font-size: 12px; }
+  .refresh-btn { width: 34px; height: 34px; min-height: 34px; font-size: 17px; }
+}
 
 /* ---------- article head ---------- */
 .article-head { padding: 6px 2px 12px; }
