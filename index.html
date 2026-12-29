@@ -17,7 +17,7 @@
 <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png">
 <link rel="icon" type="image/png" sizes="512x512" href="./icon-512.png">
 <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png">
-<link rel="stylesheet" href="./styles.css">
+<link rel="stylesheet" href="./styles.css?v=131">
 </head>
 <body>
 <div class="app">
@@ -46,7 +46,7 @@
 
     <div id="firstPlayHint" class="notice" role="note" hidden>
       <span class="notice-icon" aria-hidden="true">🎧</span>
-      <p>처음 한 번은 아래 <b>재생</b> 버튼을 눌러 주세요. 아이폰은 <b>무음 모드</b>에서 소리가 나지 않을 수 있어요. iOS Safari는 설정에서 받은 Enhanced/Siri 음성을 웹에 노출하지 않습니다. 자연스러운 AI 음성은 아래 Deepgram Aura-2 키를 입력해 사용하세요.</p>
+      <p>처음 한 번은 아래 <b>재생</b> 버튼을 눌러 주세요. 아이폰 <b>무음 모드</b>에서도 소리가 나요. iOS Safari는 설정에서 받은 Enhanced/Siri 음성을 웹에 노출하지 않습니다. 자연스러운 AI 음성은 아래 Deepgram Aura-2 키를 입력해 사용하세요.</p>
       <button id="hintClose" type="button" class="notice-close" aria-label="안내 닫기">✕</button>
     </div>
 
@@ -228,7 +228,30 @@
   </div>
 </section>
 
-<script src="./articles.js" defer></script>
-<script src="./app.js" defer></script>
+<script>
+/* v1.3.1: any script error shows up on the status line instead of leaving the app silent. */
+(function () {
+  function report(msg) {
+    try {
+      var p = document.getElementById("phaseLine");
+      if (p) { p.textContent = "오류: " + msg; p.classList.add("is-error"); }
+      var d = document.getElementById("dgStatus");
+      if (d) { d.textContent = "오류: " + msg; d.setAttribute("data-state", "error"); }
+    } catch (e) {}
+  }
+  window.__shadowingReportError = report;
+  window.addEventListener("error", function (ev) {
+    var m = (ev && (ev.message || (ev.error && ev.error.message))) || "스크립트 오류";
+    report(String(m).slice(0, 140));
+  });
+  window.addEventListener("unhandledrejection", function (ev) {
+    var r = ev && ev.reason;
+    var m = (r && (r.message || r.code)) ? (r.message || String(r.code)) : String(r || "처리되지 않은 오류");
+    report(String(m).slice(0, 140));
+  });
+})();
+</script>
+<script src="./articles.js?v=131" defer></script>
+<script src="./app.js?v=131" defer></script>
 </body>
 </html>

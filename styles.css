@@ -397,6 +397,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   text-overflow: ellipsis;
 }
 .phase.is-waiting { color: var(--accent-strong); }
+.phase.is-error { color: var(--danger); }
 .wait-track {
   height: 4px;
   border-radius: 999px;
@@ -639,6 +640,12 @@ input[type="search"].input { -webkit-appearance: none; appearance: none; }
   border-color: color-mix(in srgb, var(--accent) 45%, transparent);
   background: var(--accent-soft);
   color: var(--accent-strong);
+}
+.dg-status[data-state="connecting"],
+.dg-status[data-state="receiving"] {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: var(--amber-soft);
+  color: var(--amber-ink);
 }
 .dg-status[data-state="error"] {
   border-color: color-mix(in srgb, var(--danger) 35%, transparent);

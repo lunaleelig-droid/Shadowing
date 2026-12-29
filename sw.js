@@ -4,6 +4,13 @@
  * scope is the site root (https://lunaleelig-droid.github.io/Shadowing/).
  * Every path is relative to this file (`./`), so the app works at any subpath.
  *
+ * v1.3.1: NETWORK-FIRST for our own files. The phone was keeping an old cached
+ * index.html while a newer app.js (or the opposite) was in the cache, so a tap on
+ * 재생 could land on a page that no longer matched the script. Now every same-origin
+ * GET under our scope goes to the network first (with a short timeout) and only falls
+ * back to the cache when the phone is offline or the network is unusable. The fresh
+ * response is written back to the cache so the offline copy stays current.
+ *
  * Playback: OS TTS (speechSynthesis) by default, or Deepgram Aura-2 streaming TTS over
  * WebSocket when the user enters their own API key. The app ships no audio files (0KB),
  * and the service worker never caches audio or Deepgram requests (they are cross-origin,
@@ -14,16 +21,17 @@
  * wipes the retired v1.1.x neural-MP3 caches (audio/*.mp3) still sitting on
  * phones from earlier versions.
  */
-const CACHE_VERSION = "v1.3.0";
+const CACHE_VERSION = "v1.3.1";
 const CACHE_PREFIX = "someday-shadowing-";
 const CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
+const NETWORK_TIMEOUT_MS = 4000;
 
 const APP_SHELL = [
   "./",
   "./index.html",
-  "./styles.css",
-  "./app.js",
-  "./articles.js",
+  "./styles.css?v=131",
+  "./app.js?v=131",
+  "./articles.js?v=131",
   "./manifest.webmanifest",
   "./icon-192.png",
   "./icon-512.png",
@@ -51,6 +59,57 @@ self.addEventListener("activate", event => {
   );
 });
 
+// Network first; resolves with the cached copy when the network fails or is slower than
+// NETWORK_TIMEOUT_MS. A late network response still refreshes the cache.
+function networkFirst(req, cacheKey) {
+  return caches.open(CACHE_NAME).then(cache => {
+    return cache.match(cacheKey || req, { ignoreSearch: true }).then(cached => {
+      return new Promise(resolve => {
+        let settled = false;
+        const AC = (typeof AbortController !== "undefined") ? AbortController : null;
+        const controller = AC ? new AC() : null;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          if (controller) { try { controller.abort(); } catch (e) {} }
+          resolve(cached || Response.error());
+        }, NETWORK_TIMEOUT_MS);
+
+        let request;
+        try {
+          if (controller && req.mode === "navigate") {
+            request = new Request(req.url, { signal: controller.signal, cache: "no-cache" });
+          } else if (controller) {
+            request = new Request(req, { signal: controller.signal });
+          } else {
+            request = req;
+          }
+        } catch (e) {
+          request = req;
+        }
+
+        fetch(request).then(res => {
+          if (res && res.ok) {
+            const copy = res.clone();
+            cache.put(cacheKey || req, copy).catch(() => {});
+          }
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (controller) { try { controller.abort(); } catch (e) {} }
+          if (res && res.ok) resolve(res);
+          else resolve(cached || res);
+        }, () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(cached || Response.error());
+        });
+      });
+    });
+  }).catch(() => Response.error());
+}
+
 self.addEventListener("fetch", event => {
   const req = event.request;
   if (req.method !== "GET") return;
@@ -59,34 +118,12 @@ self.addEventListener("fetch", event => {
   if (url.origin !== self.location.origin) return; // only our own files
   if (!url.pathname.startsWith(new URL("./", self.location.href).pathname)) return; // only under our scope
 
-  // Page navigations: cached shell first (cache-first), then network.
+  // Page navigations always resolve to index.html; everything else keeps its own URL.
   if (req.mode === "navigate") {
-    event.respondWith(
-      caches.match("./index.html").then(cached => {
-        if (cached) return cached;
-        return fetch(req).then(res => {
-          if (res && res.ok) {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then(cache => cache.put("./index.html", copy));
-          }
-          return res;
-        });
-      }).catch(() => caches.match("./index.html"))
-    );
+    event.respondWith(networkFirst(req, "./index.html"));
     return;
   }
 
-  // Everything else: cache-first, fill the cache on a miss.
-  event.respondWith(
-    caches.match(req, { ignoreSearch: true }).then(cached => {
-      if (cached) return cached;
-      return fetch(req).then(res => {
-        if (res && res.status === 200 && res.type === "basic") {
-          const copy = res.clone();
-          caches.open(CACHE_NAME).then(cache => cache.put(req, copy));
-        }
-        return res;
-      }).catch(() => Response.error());
-    })
-  );
+  // Same-origin app files: network first (fresh HTML/JS/CSS), cache as the offline fallback.
+  event.respondWith(networkFirst(req));
 });

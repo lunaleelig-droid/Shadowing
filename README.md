@@ -16,6 +16,8 @@ somedaytalks 기사를 **미국/영국 발음으로 읽어 주고, 문장별로 
     - UK 보이스: `aura-2-draco-en`(기본) · `aura-2-pandora-en` (Deepgram 공식 en-GB Aura-2 보이스)
   - API 키는 이 기기 브라우저의 `localStorage`(`somedayShadowing.v1.deepgramKey`)에만 저장되며 **JSON 백업 파일에는 포함되지 않습니다**. 사이트 코드에는 키를 넣지 않습니다.
   - **아이폰 Safari 참고**: iOS Safari는 설정에서 내려받은 Enhanced/Siri 음성을 웹에 노출하지 않습니다. 자연스러운 AI 음성은 Deepgram Aura-2 키를 입력해 사용하세요. (OS TTS는 브라우저가 노출하는 보이스 중 Enhanced/Premium이 있으면 그 보이스를 먼저 고릅니다 — US: Allison › Samantha › Ava …, UK: Serena › Daniel › Stephanie …)
+  - **진행 표시 (v1.3.1)**: 재생을 누르면 화면 아래 상태줄에 `⏳ Deepgram 연결 중…` → `🎧 음성 수신 중…` → `Aura-2 재생 중`이 차례로 뜨고, 실패하면 `오류: …`가 그 자리에 보입니다. Deepgram이 6초 동안 아무 응답이 없으면 기다리지 않고 오류를 띄우고 OS TTS로 넘어갑니다.
+  - **아이폰 소리 (v1.3.1)**: Aura-2 음성은 `<audio>` 미디어 채널로 재생합니다(첫 탭에서 잠금 해제, `playsinline`). 그래서 아이폰 **무음 모드**에서도 소리가 나고, Web Audio가 잠겨 조용히 멈추는 문제가 없습니다. (Web Audio는 대체 경로로 남아 있습니다.)
 - **속도 조절**: 0.6× ~ 1.5× 프리셋과 0.5× ~ 1.8× 세밀 슬라이더(0.05 단위) — 읽는 도중에 바꾸면 현재 문장을 새 속도로 다시 읽습니다 (Aura-2는 재생 속도 `playbackRate`로 적용)
 - **재생 모드**
   - `연속 읽기`: 문단을 끝까지 이어서 낭독
@@ -74,12 +76,12 @@ somedaytalks 기사를 **미국/영국 발음으로 읽어 주고, 문장별로 
 | `app.js` | 핵심 로직(문장 분리·보이스 선택·쉐도잉 엔진)과 UI |
 | `articles.js` | 기본 내장 기사 2편 (제목·본문만, 음원 메타 없음) |
 | `manifest.webmanifest` | PWA 매니페스트 (앱 이름·아이콘·`scope: "./"`·standalone 설정) |
-| `sw.js` | 서비스 워커 (cache-first 오프라인 앱 셸, 이전 버전 캐시 자동 정리, `scope: "./"`) |
+| `sw.js` | 서비스 워커 (v1.3.1: 네트워크 우선 + 실패 시 캐시, 이전 버전 캐시 자동 정리, `scope: "./"`) |
 | `icon-192.png` / `icon-512.png` | 앱 아이콘 |
 | `icon-maskable-512.png` | Android 마스커블 아이콘 |
 | `apple-touch-icon.png` | iOS 홈 화면 아이콘 |
 
-앱 파일을 수정한 뒤 배포할 때는 `sw.js`의 `CACHE_VERSION`을 올려 주세요(예: `v1.3.0` → `v1.3.1`). 다음에 앱을 열 때 새 오프라인 캐시를 받습니다.
+앱 파일을 수정한 뒤 배포할 때는 `sw.js`의 `CACHE_VERSION`을 올리고, `index.html`의 `styles.css?v=`·`articles.js?v=`·`app.js?v=` 값과 `sw.js`의 `APP_SHELL` 쿼리도 함께 올려 주세요(예: `v=131` → `v=132`). 서비스 워커는 v1.3.1부터 **네트워크 우선**이라 다음에 앱을 열 때 항상 최신 HTML/JS를 받고, 인터넷이 없을 때만 캐시를 씁니다.
 
 ## 음성·보이스 관리 규칙 (저장소)
 
