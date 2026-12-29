@@ -120,6 +120,28 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   box-shadow: var(--shadow-sm);
 }
 .pill-btn:active { transform: scale(0.97); }
+/* v1.3.2: compact ↻ refresh button for the iPhone home-screen app (no browser chrome there) */
+.refresh-btn {
+  width: 38px;
+  height: 38px;
+  min-height: 38px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 1;
+  box-shadow: var(--shadow-sm);
+}
+.refresh-btn:active { transform: scale(0.95); }
+.refresh-btn:disabled { opacity: 0.65; cursor: default; }
+.refresh-btn.is-busy { animation: refresh-spin 0.9s linear infinite; }
+@keyframes refresh-spin { to { transform: rotate(360deg); } }
 
 /* ---------- article head ---------- */
 .article-head { padding: 6px 2px 12px; }
@@ -398,6 +420,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 }
 .phase.is-waiting { color: var(--accent-strong); }
 .phase.is-error { color: var(--danger); }
+.phase.is-notice { color: var(--amber-ink); white-space: normal; line-height: 1.35; }
 .wait-track {
   height: 4px;
   border-radius: 999px;
@@ -464,6 +487,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 }
 @media (prefers-reduced-motion: reduce) {
   .tbtn.play[data-state="waiting"] { animation: none; }
+  .refresh-btn.is-busy { animation: none; }
   .reader { scroll-behavior: auto; }
   .sent, .chip, .seg button { transition: none; }
 }

@@ -4,6 +4,9 @@
  * scope is the site root (https://lunaleelig-droid.github.io/Shadowing/).
  * Every path is relative to this file (`./`), so the app works at any subpath.
  *
+ * v1.3.2: CACHE_VERSION bump for the ↻ refresh button, and a message listener so a
+ * waiting worker can be told to take over right away (SKIP_WAITING).
+ *
  * v1.3.1: NETWORK-FIRST for our own files. The phone was keeping an old cached
  * index.html while a newer app.js (or the opposite) was in the cache, so a tap on
  * 재생 could land on a page that no longer matched the script. Now every same-origin
@@ -21,7 +24,7 @@
  * wipes the retired v1.1.x neural-MP3 caches (audio/*.mp3) still sitting on
  * phones from earlier versions.
  */
-const CACHE_VERSION = "v1.3.1";
+const CACHE_VERSION = "v1.3.2";
 const CACHE_PREFIX = "someday-shadowing-";
 const CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
 const NETWORK_TIMEOUT_MS = 4000;
@@ -29,9 +32,9 @@ const NETWORK_TIMEOUT_MS = 4000;
 const APP_SHELL = [
   "./",
   "./index.html",
-  "./styles.css?v=131",
-  "./app.js?v=131",
-  "./articles.js?v=131",
+  "./styles.css?v=132",
+  "./app.js?v=132",
+  "./articles.js?v=132",
   "./manifest.webmanifest",
   "./icon-192.png",
   "./icon-512.png",
@@ -57,6 +60,13 @@ self.addEventListener("activate", event => {
       ))
       .then(() => self.clients.claim())
   );
+});
+
+// v1.3.2: the ↻ refresh button asks a waiting worker to take over immediately.
+self.addEventListener("message", event => {
+  if (event.data && event.data.type === "SKIP_WAITING") {
+    self.skipWaiting();
+  }
 });
 
 // Network first; resolves with the cached copy when the network fails or is slower than

@@ -1698,7 +1698,7 @@
       phaseLine: $("phaseLine"), waitTrack: $("waitTrack"), waitFill: $("waitFill"),
       btnPrev: $("btnPrev"), btnReplay: $("btnReplay"), btnPlay: $("btnPlay"), btnNext: $("btnNext"),
       playIcon: $("playIcon"), btnPlayLabel: $("btnPlayLabel"),
-      btnLibrary: $("btnLibrary"), btnAdd: $("btnAdd"),
+      btnLibrary: $("btnLibrary"), btnAdd: $("btnAdd"), btnRefresh: $("btnRefresh"),
       sheetBackdrop: $("sheetBackdrop"), librarySheet: $("librarySheet"), sheetClose: $("sheetClose"),
       searchInput: $("searchInput"), articleList: $("articleList"),
       addBox: $("addBox"), addForm: $("addForm"), addTitle: $("addTitle"), addText: $("addText"),
@@ -1786,6 +1786,7 @@
       try {
         if (el.phaseLine) {
           el.phaseLine.textContent = "오류: " + msg;
+          el.phaseLine.classList.remove("is-notice", "is-waiting");
           el.phaseLine.classList.add("is-error");
         }
       } catch (e2) {}
@@ -1803,6 +1804,113 @@
         try { return fn.call(this, ev); }
         catch (err) { showFatalError(name + ": " + ((err && err.message) || err)); }
       };
+    }
+
+    /* ---------- v1.3.2: ↻ refresh button (iPhone home-screen PWA has no browser reload) ---------- */
+    var REFRESH_OFFLINE_MSG = "오프라인 상태예요. 인터넷 연결 후 다시 눌러 주세요.";
+    var REFRESH_CHECKING_MSG = "↻ 최신 버전 확인 중…";
+    var refreshing = false;
+
+    function showStatusNotice(msg) {
+      if (!el.phaseLine) return;
+      el.phaseLine.textContent = msg;
+      el.phaseLine.classList.remove("is-waiting", "is-error");
+      el.phaseLine.classList.add("is-notice");
+    }
+
+    function setRefreshBusy(busy) {
+      refreshing = !!busy;
+      if (!el.btnRefresh) return;
+      el.btnRefresh.disabled = !!busy;
+      el.btnRefresh.classList.toggle("is-busy", !!busy);
+      el.btnRefresh.setAttribute("aria-busy", busy ? "true" : "false");
+    }
+
+    // Never clears localStorage: the Deepgram key, settings, custom articles and progress stay as they are.
+    // Online: reg.update() -> activate a waiting worker (SKIP_WAITING) -> reload as soon as it takes over.
+    // Offline: no reload; just show a notice on the status line.
+    function refreshLatest() {
+      if (refreshing) return;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        showStatusNotice(REFRESH_OFFLINE_MSG);
+        return;
+      }
+      setRefreshBusy(true);
+      showStatusNotice(REFRESH_CHECKING_MSG);
+
+      var finished = false;
+      var fallbackTimer = null;
+      var sw = (typeof navigator !== "undefined") ? navigator.serviceWorker : null;
+      var onControllerChange = null;
+
+      var cleanup = function () {
+        if (fallbackTimer !== null) {
+          try { global.clearTimeout(fallbackTimer); } catch (e) {}
+          fallbackTimer = null;
+        }
+        if (onControllerChange && sw && typeof sw.removeEventListener === "function") {
+          try { sw.removeEventListener("controllerchange", onControllerChange); } catch (e2) {}
+        }
+        onControllerChange = null;
+      };
+      var reloadNow = function () {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        setRefreshBusy(false);
+        try {
+          global.location.reload();
+        } catch (e) {
+          showStatusNotice(REFRESH_OFFLINE_MSG);
+        }
+      };
+      var stayOffline = function () {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        setRefreshBusy(false);
+        showStatusNotice(REFRESH_OFFLINE_MSG);
+      };
+
+      if (!sw || typeof sw.getRegistration !== "function") {
+        reloadNow();
+        return;
+      }
+
+      // Reload the moment a new service worker takes over this page.
+      onControllerChange = function () { reloadNow(); };
+      try {
+        if (typeof sw.addEventListener === "function") {
+          sw.addEventListener("controllerchange", onControllerChange);
+        }
+      } catch (e3) {}
+
+      try {
+        sw.getRegistration().then(function (reg) {
+          if (!reg || typeof reg.update !== "function") { reloadNow(); return; }
+          var updating;
+          try { updating = reg.update(); }
+          catch (e4) { reloadNow(); return; }
+          Promise.resolve(updating).then(function () {
+            if (finished) return;
+            if (reg.waiting && typeof reg.waiting.postMessage === "function") {
+              try { reg.waiting.postMessage({ type: "SKIP_WAITING" }); } catch (e5) {}
+            }
+            if (reg.waiting || reg.installing) {
+              // The new worker needs a moment to activate & claim this page;
+              // controllerchange reloads sooner when it does.
+              fallbackTimer = global.setTimeout(reloadNow, 1200);
+            } else {
+              reloadNow(); // already running the latest service worker - just reload
+            }
+          }, function () {
+            // The update check could not reach the network: stay on the cached app.
+            stayOffline();
+          });
+        }, function () { reloadNow(); });
+      } catch (e6) {
+        reloadNow();
+      }
     }
 
     /* ---------- deepgram API key & connection status ---------- */
@@ -2192,6 +2300,7 @@
       }
       else phase = snap.finished ? "마지막 문장까지 끝났어요 · 재생을 누르면 처음부터" : (idx + 1) + " / " + total + " · 멈춤";
       el.phaseLine.textContent = phase;
+      el.phaseLine.classList.remove("is-notice");
       el.phaseLine.classList.toggle("is-waiting", snap.state === "waiting");
       el.phaseLine.classList.toggle("is-error", !!snap.errorMessage && (snap.auraFallback || snap.state === "idle"));
 
@@ -2712,6 +2821,7 @@
       // sheet
       el.btnLibrary.addEventListener("click", function () { openSheet(false); });
       el.btnAdd.addEventListener("click", function () { openSheet(true); });
+      if (el.btnRefresh) el.btnRefresh.addEventListener("click", guard("새로고침", refreshLatest));
       el.sheetClose.addEventListener("click", closeSheet);
       el.sheetBackdrop.addEventListener("click", closeSheet);
       el.searchInput.addEventListener("input", renderLibrary);
