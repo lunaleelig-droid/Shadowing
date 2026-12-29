@@ -96,7 +96,8 @@ function networkFirst(req, cacheKey) {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          if (controller) { try { controller.abort(); } catch (e) {} }
+          // NB: do not abort here on success - aborting the signal would cancel the response
+          // body we are about to hand back to the page (ERR_FAILED).
           if (res && res.ok) resolve(res);
           else resolve(cached || res);
         }, () => {
