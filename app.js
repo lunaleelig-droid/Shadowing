@@ -349,7 +349,10 @@
     this.stage = "";
     this._osStarted = false;
     var wasBusy = !!(this.synth && (this.synth.speaking || this.synth.pending));
-    if (this.synth) { try { this.synth.cancel(); } catch (e) {} }
+    // v1.3.3: only cancel when the voice is really busy. On iOS speechSynthesis, a cancel()
+    // issued right before speak() (even with nothing playing) makes the first syllable come out
+    // clipped or doubled - the same "stutter at the front" heard with the Aura-2 audio.
+    if (wasBusy) { try { this.synth.cancel(); } catch (e) {} }
     if (this.aura) { try { this.aura.stop(); } catch (e) {} }
     this._canceledWhileBusy = wasBusy;
     return this._token;
