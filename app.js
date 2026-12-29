@@ -1506,6 +1506,9 @@
       }
       if (played && typeof played.then === "function") {
         played.then(function () {}, function () {
+          // iOS refused to start: the element counts as locked again, so the next tap
+          // re-runs unlock() inside the gesture.
+          self.unlocked = false;
           finish(auraError("playback", "오디오를 시작하지 못했어요. 재생을 한 번 더 눌러 주세요.", "오디오 시작 차단"));
         });
       }
