@@ -1,7 +1,7 @@
 # somedaytalks 쉐도잉
 
 somedaytalks 기사를 **미국/영국 발음으로 읽어 주고, 문장별로 따라 말하는 쉐도잉** 연습을 돕는 설치형 웹 앱(PWA)입니다.
-MP3 파일 없이 기기의 음성 합성(Web Speech API)으로 실시간 낭독하며, 한 번 열어 두면 인터넷 없이도 실행됩니다.
+기본 내장 기사 2편은 **무료 AI 신경망 음성(US · UK MP3)**으로 미리 생성해 두어 NaturalReader급의 자연스러운 낭독과 문장별 정확한 타임스탬프 싱크를 제공하고, 직접 붙여넣은 내 기사는 기기의 음성 합성(Web Speech API)으로 읽습니다. 한 번 열어 두면 인터넷 없이도 실행됩니다.
 
 - 공개 주소: https://lunaleelig-droid.github.io/shadowing/
 - 자매 앱(단어 퀴즈): https://github.com/lunaleelig-droid/vocab-quiz
@@ -9,7 +9,9 @@ MP3 파일 없이 기기의 음성 합성(Web Speech API)으로 실시간 낭독
 ## 기능
 
 - **발음 선택**: `미국 · US` / `영국 · UK` 악센트 전환, 기기에 설치된 영어 보이스 선택
-- **속도 조절**: 0.6× ~ 1.5× 프리셋과 0.5× ~ 1.8× 세밀 슬라이더(0.05 단위)
+  - 내장 기사는 **AI Neural 음성**(US: `en-US-AvaMultilingualNeural` / UK: `en-GB-HollieNeural`)으로 재생되고, 발음 패널의 배지에 `AI Neural · US (Ava Multilingual)`처럼 표시됩니다. US/UK를 누르면 재생 중인 문장 인덱스를 유지한 채 즉시 다른 억양 MP3로 바뀝니다.
+  - 직접 추가한 내 기사는 배지에 `OS TTS (기기 음성)`으로 표시되고 기기의 음성 합성으로 재생됩니다(자동 폴백).
+- **속도 조절**: 0.6× ~ 1.5× 프리셋과 0.5× ~ 1.8× 세밀 슬라이더(0.05 단위) — AI 음원은 `playbackRate`로 피치를 유지한 채 즉시 반영
 - **재생 모드**
   - `연속 읽기`: 문단을 끝까지 이어서 낭독
   - `쉐도잉 (문장 멈춤)`: 한 문장을 읽고 따라 말할 시간만큼 멈췄다가 다음 문장으로 이동
@@ -19,7 +21,8 @@ MP3 파일 없이 기기의 음성 합성(Web Speech API)으로 실시간 낭독
 - **기사 목록**: 내장 기사 2편(Psychology Today · Someday Talks 2026-12-26 공유 글) + 검색(제목 · 본문)
 - **기사 추가**: 영어 본문을 붙여넣거나 `.txt` / `.md` 파일로 올려 내 기사로 저장 (빈 줄로 문단 구분)
 - **JSON 백업**: 내 기사와 설정(발음·속도·모드·대기·반복)을 내보내기 / 불러오기
-- **오프라인 실행**: 서비스 워커(`sw.js`)가 앱 파일을 캐시해 두어 오프라인에서도 열림
+- **기사 초기화 · 전체 초기화**: 기사 행의 `초기화`는 그 기사의 따라 말하기 위치(진행률)를 지우고, `전체 초기화`는 내 기사 전체와 모든 진행률을 지웁니다. **기사 삭제 · 초기화 시 기기에 캐시된 그 기사의 US·UK MP3 음원도 `Cache Storage`에서 즉시 삭제**됩니다.
+- **오프라인 실행**: 서비스 워커(`sw.js`)가 앱 파일을 캐시해 두어 오프라인에서도 열림. AI MP3는 앱 첫 로딩을 방해하지 않도록 **온디맨드 캐시**(처음 재생할 때만 캐시에 저장, 앱 셸에는 미리 받지 않음)로 처리합니다.
 - 모든 경로가 상대 경로(`./`)라서 GitHub Pages의 하위 주소(`/shadowing/`)에서도 그대로 동작
 
 ## 홈 화면에 추가 (설치)
@@ -46,11 +49,18 @@ MP3 파일 없이 기기의 음성 합성(Web Speech API)으로 실시간 낭독
 | `index.html` | 앱 화면 본체 |
 | `styles.css` | 화면 스타일 |
 | `app.js` | 핵심 로직(문장 분리·보이스 선택·쉐도잉 엔진)과 UI |
-| `articles.js` | 기본 내장 기사 2편 |
+| `articles.js` | 기본 내장 기사 2편 (+ 기사별 `audio` 메타: US/UK MP3 경로·보이스명·문장별 `timingsUs`/`timingsUk`) |
+| `audio/` | 내장 기사용 AI 신경망 음성 MP3 4개 (`builtin-exceptional-us/uk.mp3`, `builtin-pleasure-us/uk.mp3`, 24kHz · 48kbps · mono) |
 | `manifest.webmanifest` | PWA 매니페스트 (앱 이름·아이콘·`scope: "./"`·standalone 설정) |
-| `sw.js` | 서비스 워커 (cache-first 오프라인 캐시, `scope: "./"`) |
+| `sw.js` | 서비스 워커 (cache-first 오프라인 캐시 + `audio/*.mp3` 온디맨드·Range 대응 캐시, `scope: "./"`) |
 | `icon-192.png` / `icon-512.png` | 앱 아이콘 |
 | `icon-maskable-512.png` | Android 마스커블 아이콘 |
 | `apple-touch-icon.png` | iOS 홈 화면 아이콘 |
 
-앱 파일을 수정한 뒤 배포할 때는 `sw.js`의 `CACHE_VERSION`을 올려 주세요(예: `v1.0.1` → `v1.0.2`). 다음에 앱을 열 때 새 오프라인 캐시를 받습니다.
+앱 파일을 수정한 뒤 배포할 때는 `sw.js`의 `CACHE_VERSION`을 올려 주세요(예: `v1.0.1` → `v1.1.0`). 다음에 앱을 열 때 새 오프라인 캐시를 받습니다.
+
+## 내장 기사 · 음원 관리 규칙 (저장소)
+
+- 내장 기사를 GitHub 저장소에서 삭제하거나 교체할 때는 **`articles.js`의 해당 기사 객체와 `audio/` 안의 그 기사 US·UK MP3 파일을 함께 삭제**하고 `CACHE_VERSION`을 올려 주세요. 앱의 기사 초기화/삭제는 기기 캐시만 지우므로, 저장소에 남은 파일은 다음 캐시 버전에서 다시 내려받아집니다.
+- 문장별 타임스탬프(`timingsUs` / `timingsUk`)는 반드시 `buildSentenceList(article).length`와 1:1로 맞춰야 합니다. 길이가 다르면 그 기사는 자동으로 OS TTS로 폴백합니다.
+- 음원은 `edge-tts`(Microsoft Azure Neural)로 문장 단위 생성 → `ffmpeg` 24kHz/48kbps mono MP3로 합치는 방식이며, 문장 끝에는 다음 문장 시작 전까지 여유 무음(약 0.1초)과 끝 여유(0.13초)를 둡니다.

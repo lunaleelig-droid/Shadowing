@@ -242,7 +242,40 @@
     this._pausedFrom = null;
     this._utterance = null;
     this._canceledWhileBusy = false;
+
+    // Optional pre-rendered neural audio (HTMLAudioElement + per-sentence timings)
+    this.audioEl = null;
+    this.timings = null;          // [[startSec, endSec], ...] 1:1 with sentences
+    this._audioStart = 0;
+    this._audioEnd = 0;
+    this._audioPlayRequested = false;
+    this._audioSeeked = false;
+    this._pausedPosSec = null;
   }
+
+  ShadowingEngine.prototype._audioActive = function () {
+    return !!(this.audioEl && this.timings && this.sentences.length &&
+      this.timings.length === this.sentences.length);
+  };
+
+  ShadowingEngine.prototype.setAudio = function (audioEl, timings) {
+    this.audioEl = audioEl || null;
+    this.timings = (timings && timings.length) ? timings : null;
+    this._pausedPosSec = null;
+    return this._audioActive();
+  };
+
+  ShadowingEngine.prototype._applyAudioRate = function () {
+    var a = this.audioEl;
+    if (!a) return;
+    try {
+      a.defaultPlaybackRate = this.rate;
+      a.playbackRate = this.rate;
+      a.preservesPitch = true;
+      a.webkitPreservesPitch = true;
+      a.mozPreservesPitch = true;
+    } catch (e) { /* ignore */ }
+  };
 
   ShadowingEngine.prototype.load = function (sentences, startIndex) {
     this._stopAudio();
@@ -256,6 +289,7 @@
     this._waitRemaining = 0;
     this._waitTotal = 0;
     this._pausedFrom = null;
+    this._pausedPosSec = null;
     this.lastError = "";
     this._emit();
   };
@@ -274,6 +308,7 @@
       mode: this.mode,
       waitSetting: this.waitSetting,
       finished: this.finished,
+      audio: this._audioActive(),
       error: this.lastError
     };
   };
@@ -290,14 +325,18 @@
     this._token++;
     this._clearTimer();
     this._utterance = null;
+    this._audioPlayRequested = false;
+    this._audioSeeked = false;
     var wasBusy = !!(this.synth && (this.synth.speaking || this.synth.pending));
     if (this.synth) { try { this.synth.cancel(); } catch (e) {} }
+    if (this.audioEl) { try { this.audioEl.pause(); } catch (e) {} }
     this._canceledWhileBusy = wasBusy;
     return this._token;
   };
 
   ShadowingEngine.prototype._scheduleSpeak = function (token) {
     this._clearTimer();
+    if (this._audioActive()) { this._speak(token); return; }
     var self = this;
     var busy = this._canceledWhileBusy || !!(this.synth && (this.synth.speaking || this.synth.pending));
     this._canceledWhileBusy = false;
@@ -313,6 +352,7 @@
     if (token !== this._token || this.state !== "speaking") return;
     var item = this.sentences[this.index];
     if (!item) { this.state = "idle"; this._emit(); return; }
+    if (this._audioActive()) { this._speakAudio(token, null); return; }
     if (!this.synth || !this.Utterance) {
       this.lastError = "unsupported";
       this.state = "idle";
@@ -349,6 +389,75 @@
     try { this.synth.speak(utt); } catch (e) { this.lastError = "speak-failed"; }
   };
 
+  /* ---------- neural MP3 playback (exact per-sentence timings) ---------- */
+  ShadowingEngine.prototype._speakAudio = function (token, startSec) {
+    if (token !== this._token || this.state !== "speaking") return;
+    var t = this.timings && this.timings[this.index];
+    if (!t || t.length < 2) { this.lastError = "audio-timing"; this.state = "idle"; this._emit(); return; }
+    var start = (typeof startSec === "number" && isFinite(startSec)) ? startSec : t[0];
+    if (start < t[0] || start >= t[1] - 0.05) start = t[0];
+    this._audioStart = start;
+    this._audioEnd = t[1];
+    this._audioPlayRequested = false;
+    this._audioSeeked = false;
+    this._tickAudio(token);
+  };
+
+  ShadowingEngine.prototype._requestAudioPlay = function (token) {
+    var self = this;
+    var audio = this.audioEl;
+    this._audioPlayRequested = true;
+    this.lastError = "";
+    this._applyAudioRate();
+    try { audio.currentTime = this._audioStart; } catch (e) {}
+    var pr = null;
+    try { pr = audio.play(); } catch (e) { this.lastError = "audio-play-failed"; }
+    if (pr && typeof pr.catch === "function") {
+      pr.catch(function () {
+        if (token !== self._token) return;
+        if (self.state !== "speaking") return;
+        self._audioPlayRequested = false;
+        self.lastError = "autoplay-blocked";
+        self._pausedFrom = "speaking";
+        self.state = "paused";
+        self._clearTimer();
+        self._emit();
+      });
+    }
+  };
+
+  ShadowingEngine.prototype._tickAudio = function (token) {
+    this._clearTimer();
+    if (token !== this._token || this.state !== "speaking" || !this._audioActive()) return;
+    var self = this;
+    var audio = this.audioEl;
+    var start = this._audioStart;
+    var end = this._audioEnd;
+    if ((audio.readyState === 0 || audio.readyState === undefined) && !this._audioPlayRequested) {
+      this._requestAudioPlay(token);
+    }
+    if (audio.readyState >= 1) {
+      if (!this._audioSeeked) {
+        this._audioSeeked = true;
+        this._applyAudioRate();
+        if (Math.abs(audio.currentTime - start) > 0.05) { try { audio.currentTime = start; } catch (e) {} }
+        if (audio.paused && !this.lastError) { this._requestAudioPlay(token); }
+      }
+      var cur = audio.currentTime;
+      if (audio.ended || cur >= end - 0.004) {
+        try { audio.pause(); } catch (e) {}
+        this._audioPlayRequested = false;
+        this._audioSeeked = false;
+        this._afterSpoken(token);
+        return;
+      }
+      var remain = (end - cur) * 1000 / Math.max(0.25, this.rate);
+      this._timer = this.schedule(function () { self._timer = null; self._tickAudio(token); }, Math.max(8, Math.min(20, remain)));
+      return;
+    }
+    this._timer = this.schedule(function () { self._timer = null; self._tickAudio(token); }, 15);
+  };
+
   ShadowingEngine.prototype._afterSpoken = function (token) {
     this.repeatDone += 1;
     var moreRepeats = this.repeat === Infinity || this.repeatDone < this.repeat;
@@ -375,6 +484,7 @@
     this._waitRemaining = 0;
     this._waitTotal = 0;
     this._pausedFrom = null;
+    this._pausedPosSec = null;
     var token = this._stopAudio();
     this.state = "speaking";
     this._emit();
@@ -432,6 +542,10 @@
     this._pausedFrom = this.state;
     if (this.state === "waiting") {
       this._waitRemaining = Math.max(0, this._waitDeadline - this.now());
+    } else if (this._audioActive() && this.audioEl) {
+      var a = this.audioEl;
+      var cur = a.currentTime;
+      this._pausedPosSec = (a.readyState >= 1 && cur > this._audioStart - 0.01 && cur < this._audioEnd) ? cur : null;
     }
     this._stopAudio();
     this.state = "paused";
@@ -448,6 +562,15 @@
       this._waitDeadline = this.now() + this._waitRemaining;
       this._emit();
       this._tickWait(waitToken);
+      return;
+    }
+    if (from === "speaking" && this._audioActive()) {
+      var audioToken = this._stopAudio();
+      this.state = "speaking";
+      this._emit();
+      var pos = this._pausedPosSec;
+      this._pausedPosSec = null;
+      this._speakAudio(audioToken, pos);
       return;
     }
     var token = this._stopAudio();
@@ -499,6 +622,7 @@
     if (!Number.isFinite(r) || Math.abs(r - this.rate) < 1e-9) return;
     this.rate = Math.round(r * 100) / 100;
     if (this.state === "speaking") {
+      if (this._audioActive()) { this._applyAudioRate(); this._emit(); return; }
       var token = this._stopAudio();
       this._emit();
       this._scheduleSpeak(token);
@@ -510,9 +634,25 @@
   ShadowingEngine.prototype.setVoice = function (accent, voice) {
     var nextAccent = accent || "en-US";
     var nextVoice = voice || null;
-    var changed = this.accent !== nextAccent || this.voice !== nextVoice;
+    var accentChanged = this.accent !== nextAccent;
+    var changed = accentChanged || this.voice !== nextVoice;
     this.accent = nextAccent;
     this.voice = nextVoice;
+    if (this._audioActive()) {
+      // In neural-audio mode a device voice change is irrelevant; an accent change
+      // switches to the other accent's MP3 and re-plays the current sentence.
+      if (accentChanged) {
+        this._pausedPosSec = null;
+        if (this.state === "speaking") {
+          var atoken = this._stopAudio();
+          this._emit();
+          this._scheduleSpeak(atoken);
+          return;
+        }
+        this._emit();
+      }
+      return;
+    }
     if (changed && this.state === "speaking") {
       var token = this._stopAudio();
       this._emit();
@@ -559,6 +699,35 @@
   };
 
   /* ============================================================
+   * 3.5 Neural audio metadata helpers
+   * ============================================================ */
+
+  function audioForAccent(article, accent) {
+    var a = article && article.audio;
+    if (!a || typeof a !== "object") return null;
+    var uk = normalizeLang(accent) === "en-gb";
+    var src = uk ? a.uk : a.us;
+    var timings = uk ? a.timingsUk : a.timingsUs;
+    if (!src || !Array.isArray(timings) || !timings.length) return null;
+    return {
+      accent: uk ? "en-GB" : "en-US",
+      src: src,
+      timings: timings,
+      voice: (uk ? a.voiceUk : a.voiceUs) || (uk ? "UK Neural" : "US Neural"),
+      engine: (uk ? a.engineUk : a.engineUs) || ""
+    };
+  }
+
+  function audioUrlsForArticle(article) {
+    var out = [];
+    var a = article && article.audio;
+    if (!a) return out;
+    if (typeof a.us === "string" && a.us) out.push(a.us);
+    if (typeof a.uk === "string" && a.uk) out.push(a.uk);
+    return out;
+  }
+
+  /* ============================================================
    * 4. Core export
    * ============================================================ */
 
@@ -576,7 +745,9 @@
     exactAccentVoices: exactAccentVoices,
     pickBestVoice: pickBestVoice,
     estimateWaitMs: estimateWaitMs,
-    ShadowingEngine: ShadowingEngine
+    ShadowingEngine: ShadowingEngine,
+    audioForAccent: audioForAccent,
+    audioUrlsForArticle: audioUrlsForArticle
   };
 
   global.ShadowingCore = Core;
@@ -636,7 +807,7 @@
       articleMeta: $("articleMeta"), articleTitle: $("articleTitle"), articleSubtitle: $("articleSubtitle"),
       firstPlayHint: $("firstPlayHint"), hintClose: $("hintClose"), noTts: $("noTts"),
       reader: $("reader"),
-      voiceSelect: $("voiceSelect"), voiceNote: $("voiceNote"),
+      voiceSelect: $("voiceSelect"), voiceNote: $("voiceNote"), voiceBadge: $("voiceBadge"),
       rateValue: $("rateValue"), rateSlider: $("rateSlider"),
       shadowOptions: $("shadowOptions"), shadowNote: $("shadowNote"),
       phaseLine: $("phaseLine"), waitTrack: $("waitTrack"), waitFill: $("waitFill"),
@@ -647,7 +818,8 @@
       searchInput: $("searchInput"), articleList: $("articleList"),
       addBox: $("addBox"), addForm: $("addForm"), addTitle: $("addTitle"), addText: $("addText"),
       addFile: $("addFile"), addSubmit: $("addSubmit"), addStatus: $("addStatus"),
-      btnExport: $("btnExport"), importFile: $("importFile"), sheetHint: $("sheetHint")
+      btnExport: $("btnExport"), importFile: $("importFile"), sheetHint: $("sheetHint"),
+      btnResetAll: $("btnResetAll")
     };
 
     /* ---------- state ---------- */
@@ -726,6 +898,71 @@
     engine.waitSetting = settings.waitSetting;
     engine.repeat = repeatFromSetting(settings.repeat);
 
+    /* ---------- neural MP3 audio element ---------- */
+    var audioEl = null;
+    if (typeof global.Audio === "function") {
+      audioEl = new global.Audio();
+      audioEl.preload = "none"; // load on first play; the service worker caches it on demand
+      audioEl.setAttribute("playsinline", "");
+    }
+
+    function applyAudioForCurrent() {
+      if (!audioEl) { engine.setAudio(null, null); return null; }
+      var ai = audioForAccent(currentArticle, settings.accent);
+      if (!ai) {
+        try { audioEl.pause(); } catch (e) {}
+        engine.setAudio(null, null);
+        return null;
+      }
+      if (audioEl.getAttribute("data-src") !== ai.src) {
+        try { audioEl.pause(); } catch (e) {}
+        audioEl.setAttribute("data-src", ai.src);
+        audioEl.src = ai.src;
+        try { audioEl.load(); } catch (e) {}
+      }
+      engine.setAudio(audioEl, ai.timings);
+      engine._applyAudioRate();
+      return ai;
+    }
+
+    function clearAudioElement() {
+      if (!audioEl) return;
+      try { audioEl.pause(); } catch (e) {}
+      audioEl.removeAttribute("data-src");
+      audioEl.removeAttribute("src");
+      try { audioEl.load(); } catch (e) {}
+    }
+
+    /* ---------- Cache Storage cleanup for cached MP3s ---------- */
+    function absoluteAudioKey(u) {
+      try {
+        var abs = new URL(u, global.location.href);
+        return abs.origin + abs.pathname;
+      } catch (e) { return u; }
+    }
+
+    function deleteCacheUrls(urls) {
+      if (!urls || !urls.length) return Promise.resolve(0);
+      if (!global.caches || typeof global.caches.keys !== "function") return Promise.resolve(0);
+      var keys = urls.map(absoluteAudioKey);
+      return global.caches.keys().then(function (names) {
+        var relevant = names.filter(function (n) { return n.indexOf("someday-shadowing-") === 0; });
+        return Promise.all(relevant.map(function (n) {
+          return global.caches.open(n).then(function (cache) {
+            return Promise.all(keys.map(function (k) {
+              return cache.delete(k).then(function (ok) { return ok ? 1 : 0; }, function () { return 0; });
+            }));
+          });
+        }));
+      }).then(function (all) {
+        var n = 0;
+        for (var i = 0; i < all.length; i++) {
+          for (var j = 0; j < all[i].length; j++) n += all[i][j];
+        }
+        return n;
+      }).catch(function () { return 0; });
+    }
+
     /* ---------- voices ---------- */
     function readVoices() {
       if (!synth || typeof synth.getVoices !== "function") return [];
@@ -796,6 +1033,26 @@
         note = "“" + best.name + "” 보이스로 읽어요. 드롭다운에서 다른 보이스를 고를 수 있어요.";
       }
       el.voiceNote.textContent = note;
+      syncVoiceSource();
+    }
+
+    function syncVoiceSource() {
+      var ai = audioForAccent(currentArticle, settings.accent);
+      if (el.voiceBadge) {
+        if (ai) {
+          el.voiceBadge.textContent = "AI Neural · " + (ai.accent === "en-GB" ? "UK" : "US") + " (" + ai.voice + ")";
+          el.voiceBadge.classList.add("is-ai");
+          el.voiceBadge.setAttribute("data-source", "ai");
+        } else {
+          el.voiceBadge.textContent = "OS TTS (기기 음성)";
+          el.voiceBadge.classList.remove("is-ai");
+          el.voiceBadge.setAttribute("data-source", "tts");
+        }
+      }
+      if (el.voiceSelect) el.voiceSelect.disabled = !!ai;
+      if (ai) {
+        el.voiceNote.textContent = "이 기사는 미리 만든 AI 신경망 음성(MP3)으로 재생돼요. 위의 US·UK 버튼으로 발음을 바로 바꿀 수 있고, 기기 보이스 선택은 직접 추가한 기사에만 쓰여요.";
+      }
     }
 
     function refreshVoices() {
@@ -983,6 +1240,8 @@
       }
       lastSavedIndex = -1;
       engine.load(sentences, start);
+      applyAudioForCurrent();
+      applyPrefsToUI();
     }
 
     /* ---------- library sheet ---------- */
@@ -1028,6 +1287,14 @@
       });
       row.appendChild(openBtn);
 
+      var resetBtn = doc.createElement("button");
+      resetBtn.type = "button";
+      resetBtn.className = "article-reset";
+      resetBtn.setAttribute("aria-label", article.title + " 초기화");
+      resetBtn.textContent = "초기화";
+      resetBtn.addEventListener("click", function () { resetArticle(article.id); });
+      row.appendChild(resetBtn);
+
       if (!article.builtin) {
         var delBtn = doc.createElement("button");
         delBtn.type = "button";
@@ -1063,13 +1330,55 @@
       for (var i = 0; i < customArticles.length; i++) if (customArticles[i].id === id) target = customArticles[i];
       if (!target) return;
       if (!global.confirm('"' + target.title + '" 기사를 삭제할까요?')) return;
+      var removedUrls = audioUrlsForArticle(target);
       customArticles = customArticles.filter(function (a) { return a.id !== id; });
       persistCustom();
       delete progress[id];
       persistProgress();
+      if (removedUrls.length) {
+        if (currentArticle && currentArticle.id === id) clearAudioElement();
+        deleteCacheUrls(removedUrls);
+      }
       if (currentArticle && currentArticle.id === id) openArticle(builtin[0] ? builtin[0].id : (customArticles[0] && customArticles[0].id), { fromTop: true });
       renderLibrary();
-      el.sheetHint.textContent = "기사를 삭제했어요.";
+      el.sheetHint.textContent = "기사를 삭제했어요." + (removedUrls.length ? " 캐시된 음성도 함께 삭제했어요." : "");
+    }
+
+    // 기사 초기화: 진행률 삭제 + 해당 기사에 캐시된 US·UK MP3를 Cache Storage에서 즉시 삭제
+    function resetArticle(id) {
+      var article = findArticle(id);
+      if (!article) return;
+      if (!global.confirm('"' + article.title + '" 기사를 초기화할까요?\n\n· 따라 말하기 위치(진행률) 삭제\n· 이 기기의 캐시된 음성(US·UK MP3) 삭제')) return;
+      delete progress[id];
+      persistProgress();
+      var urls = audioUrlsForArticle(article);
+      if (currentArticle && currentArticle.id === id) {
+        clearAudioElement();
+        openArticle(id, { fromTop: true });
+      }
+      deleteCacheUrls(urls).then(function (n) {
+        el.sheetHint.textContent = '“' + article.title + '” 기사를 초기화했어요' +
+          (urls.length ? " · 캐시된 음성 " + n + "개 삭제" : "") + ".";
+      });
+      renderLibrary();
+    }
+
+    // 전체 초기화: 내 기사 전체 비우기 + 모든 진행률·캐시된 음성(MP3) 삭제
+    function resetAllArticles() {
+      if (!global.confirm('전체 초기화할까요?\n\n· 내 기사 모두 삭제\n· 모든 기사의 따라 말하기 위치 삭제\n· 기기에 캐시된 음성(US·UK MP3) 모두 삭제')) return;
+      var urls = [];
+      allArticles().forEach(function (a) { urls = urls.concat(audioUrlsForArticle(a)); });
+      customArticles = [];
+      persistCustom();
+      progress = {};
+      persistProgress();
+      clearAudioElement();
+      renderLibrary();
+      deleteCacheUrls(urls).then(function (n) {
+        var first = builtin[0] || customArticles[0];
+        if (first) openArticle(first.id, { fromTop: true });
+        el.sheetHint.textContent = "전체 초기화했어요 · 기사·진행률" + (urls.length ? "· 캐시된 음성 " + n + "개" : "") + " 삭제됨.";
+      });
     }
 
     function addArticleFromForm() {
@@ -1222,6 +1531,7 @@
           if (accent !== "en-US" && accent !== "en-GB") return;
           settings.accent = accent;
           persistSettings();
+          applyAudioForCurrent();
           engine.setVoice(settings.accent, resolveVoice());
           applyPrefsToUI();
         });
@@ -1319,6 +1629,7 @@
       el.addFile.addEventListener("change", handleAddFile);
       el.btnExport.addEventListener("click", exportBackup);
       el.importFile.addEventListener("change", handleImportFile);
+      if (el.btnResetAll) el.btnResetAll.addEventListener("click", resetAllArticles);
 
       doc.addEventListener("keydown", function (ev) {
         if (ev.key === "Escape" && !el.librarySheet.hidden) { closeSheet(); return; }
@@ -1338,7 +1649,8 @@
 
     /* ---------- boot ---------- */
     function boot() {
-      if (!synth || !UtteranceCtor) {
+      var audioCapable = typeof global.Audio === "function";
+      if ((!synth || !UtteranceCtor) && !audioCapable) {
         el.noTts.hidden = false;
       }
       bind();

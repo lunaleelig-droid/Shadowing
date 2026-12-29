@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>somedaytalks 쉐도잉</title>
-<meta name="description" content="somedaytalks 기사 US/UK 낭독 · 속도 조절 · 문장별 쉐도잉 · 기사 업로드 (MP3 0KB, 실시간 음성 합성)">
+<meta name="description" content="somedaytalks 기사 US/UK AI 신경망 음성 MP3 · 속도 조절 · 문장별 쉐도잉 · 기사 업로드">
 <meta name="theme-color" content="#0E7C6B" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#121513" media="(prefers-color-scheme: dark)">
 <meta name="color-scheme" content="light dark">
@@ -66,6 +66,7 @@
             <button type="button" data-accent="en-GB" aria-pressed="false">영국 · UK</button>
           </div>
         </div>
+        <div class="voice-source"><span id="voiceBadge" class="voice-badge" data-source="tts">OS TTS (기기 음성)</span></div>
         <label class="field-label" for="voiceSelect">보이스</label>
         <select id="voiceSelect" class="select"></select>
         <p id="voiceNote" class="hint"></p>
@@ -185,6 +186,10 @@
         <input id="importFile" type="file" accept=".json,application/json" hidden>
       </label>
     </div>
+    <div class="backup-row reset-row">
+      <button id="btnResetAll" type="button" class="ghost-btn ghost-danger">🧹 전체 초기화 (내 기사·진행률·음성 캐시)</button>
+    </div>
+    <p class="hint">기사 행의 <b>초기화</b>나 <b>삭제</b>를 하면 그 기사의 따라 말하기 위치와 기기에 캐시된 음성(US·UK MP3)도 함께 삭제돼요.</p>
     <p id="sheetHint" class="hint" role="status"></p>
   </div>
 </section>
